@@ -52,9 +52,11 @@ function logicalDate(d, dayStartHour = 4) {
   if (x.getHours() < dayStartHour) x.setDate(x.getDate() - 1);
   return ymd(x);
 }
-function entryTime(when, dayStartHour) {
-  const actualDate = ymd(when);
-  return { time: hm(when), timeDate: actualDate === logicalDate(when, dayStartHour) ? null : actualDate };
+function entryTime(when, dayStartHour = 4, recordedAt = null) {
+  const targetDate = logicalDate(when, dayStartHour);
+  const stamp = recordedAt || when;
+  const actualDate = ymd(stamp);
+  return { time: hm(stamp), timeDate: actualDate === targetDate ? null : actualDate };
 }
 function recordDateLabel(actualDate, diaryDate) {
   const year = actualDate.slice(0, 4) === diaryDate.slice(0, 4) ? "" : `${actualDate.slice(0, 4)}年`;
@@ -771,7 +773,7 @@ var Composer = class {
       this.buji = false;
     } else {
       const [y, m, d] = ymdStr.split("-").map(Number);
-      this.when = new Date(y, m - 1, d, 21, 30);
+      this.when = new Date(y, m - 1, d, 12, 0);
       this.buji = true;
     }
     const tp = this.q(".ds-timepop");
@@ -1045,9 +1047,9 @@ var Composer = class {
         this.update();
       }
       if (a === "preset-yest" || a === "preset-prev2") {
-        const d = /* @__PURE__ */ new Date();
+        const d = parseYmd(logicalDate(/* @__PURE__ */ new Date(), this.host.dayStartHour()));
         d.setDate(d.getDate() - (a === "preset-yest" ? 1 : 2));
-        d.setHours(21, 30, 0, 0);
+        d.setHours(12, 0, 0, 0);
         this.when = d;
         this.buji = true;
         this.syncTimeInput();
@@ -1320,7 +1322,7 @@ var Composer = class {
     if (this.mode === "new" && this.buji && !/补记/.test(sub)) {
       sub = sub ? `\u8865\u8BB0 \xB7 ${sub}` : "\u8865\u8BB0";
     }
-    return { body, sub, tags, when: this.when, atts: this.atts };
+    return { body, sub, tags, when: this.when, buji: this.mode === "new" && !!this.buji, atts: this.atts };
   }
   editSignature() {
     const state = this.state();
@@ -1364,17 +1366,22 @@ var Composer = class {
     return true;
   }
   update() {
-    const st = this.state(), w = st.when || /* @__PURE__ */ new Date(), hour = this.host.dayStartHour();
+    const now = /* @__PURE__ */ new Date();
+    const st = this.state(), w = st.when || now, hour = this.host.dayStartHour();
     this.host.onChange?.(st);
-    const date = logicalDate(w, hour), actualDate = ymd(w), today = ymd(/* @__PURE__ */ new Date());
+    const date = logicalDate(w, hour), actualDate = ymd(w), today = ymd(now), todayLog = logicalDate(now, hour);
     const y = parseYmd(today);
     y.setDate(y.getDate() - 1);
+    const yLog = parseYmd(todayLog);
+    yLog.setDate(yLog.getDate() - 1);
     const late = w.getHours() < hour;
     const dayTxt = actualDate === today ? "\u4ECA\u5929" : actualDate === ymd(y) ? "\u6628\u5929" : recordDateLabel(actualDate, date);
+    const bujiDayTxt = date === todayLog ? "\u4ECA\u5929" : date === ymd(yLog) ? "\u6628\u5929" : recordDateLabel(date, todayLog);
     const meta = this.q(".ds-meta");
     if (meta && this.mode === "new") {
-      const prefix = this.buji ? "\u8865\u8BB0 \xB7 " : "";
-      const txt = late ? `${prefix}${recordDateLabel(actualDate, date)} ${hm(w)}` : `${prefix}${dayTxt} ${hm(w)}`;
+      const txt = this.buji
+        ? `\u8865\u8BB0 \xB7 ${bujiDayTxt}`
+        : late ? `${recordDateLabel(actualDate, date)} ${hm(w)}` : `${dayTxt} ${hm(w)}`;
       meta.innerHTML = `<span data-icon="clock"></span><span>${esc(txt)}</span><span data-icon="chevron-down"></span>`;
       meta.querySelectorAll("[data-icon]").forEach((el) => icon(el, el.dataset.icon));
       meta.classList.toggle("is-late", late || this.buji);
@@ -1390,9 +1397,16 @@ var Composer = class {
       bujiBtn.classList.toggle("is-on", this.buji);
       bujiBtn.textContent = this.buji ? "\u2713 \u6807\u8BB0\u4E3A\u8865\u8BB0" : "\u6807\u8BB0\u4E3A\u8865\u8BB0";
     }
-    this.box.classList.toggle("is-late", late);
+    this.box.classList.toggle("is-late", !this.buji && late);
     const hint = this.q(".ds-hint");
-    if (hint) hint.textContent = late ? `\u51CC\u6668 ${hour} \u70B9\u524D\uFF0C\u8BB0\u5230 ${+date.slice(5, 7)}\u6708${+date.slice(8)}\u65E5` : "";
+    if (hint) {
+      if (this.buji) {
+        const stampTxt = today === date ? hm(now) : `${recordDateLabel(today, date)} ${hm(now)}`;
+        hint.textContent = `\u5F52\u5165 ${recordDateLabel(date, todayLog)}\uFF0C\u6807\u9898\u8BB0\u5F55\u8865\u8BB0\u65F6\u95F4 ${stampTxt}`;
+      } else {
+        hint.textContent = late ? `\u51CC\u6668 ${hour} \u70B9\u524D\uFF0C\u8BB0\u5230 ${+date.slice(5, 7)}\u6708${+date.slice(8)}\u65E5` : "";
+      }
+    }
     const send = this.q(".ds-send");
     if (send) send.disabled = this.busy || !st.body.trim() && !st.tags.length && !st.sub && !st.atts.length;
     const pv = this.q(".ds-preview");
@@ -2403,8 +2417,9 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
         this.setSheet(null);
       },
       submit: async (st) => {
-        const wasBuji = this.composer?.buji;
-        const r = await this.store.append(st.when || /* @__PURE__ */ new Date(), { sub: st.sub, body: st.body, tags: st.tags }, st.atts);
+        const now = /* @__PURE__ */ new Date();
+        const wasBuji = !!st.buji;
+        const r = await this.store.append(st.when || now, { sub: st.sub, body: st.body, tags: st.tags }, st.atts, wasBuji ? now : null);
         this.clearDraft();
         this.S.date = null;
         this.S.filter = "";
@@ -2921,12 +2936,13 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
     return d?.sections[+key.slice(i + 1)] || null;
   }
   previewNew(st) {
-    const w = st.when || /* @__PURE__ */ new Date();
+    const now = /* @__PURE__ */ new Date();
+    const w = st.when || now;
     const date = logicalDate(w, this.settings.dayStartHour);
     const path = this.store.pathFor(date);
     const existing = this.store.texts.get(path) ?? null;
     const body = resolveInlineImages(st.body, st.atts, (a, i) => `${this.store.attFolder}/${a.kind === "img" ? "IMG" : "\u5F55\u97F3"}_\u2026${i ? "_" + i : ""}.${a.ext}`);
-    const entry = { ...entryTime(w, this.settings.dayStartHour), sub: st.sub, body, tags: st.tags };
+    const entry = { ...entryTime(w, this.settings.dayStartHour, st.buji ? now : null), sub: st.sub, body, tags: st.tags };
     return { path, created: existing == null, text: planAppend(existing, date, entry, this.settings.sourceValue, this.settings.dayStartHour, this.store.ownedFor(path)), mark: sectionLines(entry).join("\n") };
   }
   /* ---------------- 渲染 ---------------- */
@@ -3076,7 +3092,7 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
   card(s, dayTags = []) {
     const key = `${s.path}#${s.idx}`;
     const long = s.text.length > 150 || s.hasImg && s.text.length > 75 || s.content.split("\n").length > 8;
-    const when = s.time ? `<span class="ds-t">${esc(sectionTimeLabel(s))}</span>${s.late ? '<span class="ds-late">\u51CC\u6668</span>' : ""}${s.buji ? '<span class="ds-buji-mark">\xB7 \u8865\u8BB0</span>' : ""}` : "";
+    const when = s.time ? `<span class="ds-t">${esc(sectionTimeLabel(s))}</span>${s.late && !s.buji ? '<span class="ds-late">\u51CC\u6668</span>' : ""}${s.buji ? '<span class="ds-buji-mark">\xB7 \u8865\u8BB0</span>' : ""}` : "";
     const subClean = s.buji ? s.sub.replace(/^\u8865\u8BB0\s*[·|｜:\uFF1A-]?\s*/, "") : s.sub;
     const sub = subClean ? `<h3 class="ds-sub">${highlight(`>${esc(subClean)}<`, this.S.q).slice(1, -1)}</h3>` : "";
     const ctx = { resolve: (l) => this.store.resolve(l, s.path) };
@@ -3711,10 +3727,10 @@ var DiaryStore = class {
     return { ...input, body };
   }
   /** 新写一条：按「凌晨 N 点前算前一天」找到文件；不存在就新建 */
-  async append(when, input, atts = []) {
+  async append(when, input, atts = [], recordedAt = null) {
     const date = logicalDate(when, this.hour);
     const path = this.guard(this.pathFor(date));
-    const entry = await this.withAttachments({ ...input, ...entryTime(when, this.hour) }, atts, when);
+    const entry = await this.withAttachments({ ...input, ...entryTime(when, this.hour, recordedAt) }, atts, recordedAt || when);
     const src = this.settings().sourceValue || "memos";
     let file = this.fileAt(path), created = false;
     if (!file) {

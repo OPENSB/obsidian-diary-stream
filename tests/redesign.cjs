@@ -5,15 +5,22 @@ const assert = require('node:assert/strict');
 const { test } = require('node:test');
 
 const source = readFileSync(join(__dirname, '..', 'main.js'), 'utf8');
+class MockTFile {}
 const context = vm.createContext({
   module: { exports: {} },
-  require: () => ({ ItemView: class {}, Plugin: class {}, PluginSettingTab: class {} })
+  require: () => ({
+    ItemView: class {},
+    Plugin: class {},
+    PluginSettingTab: class {},
+    TFile: MockTFile,
+    normalizePath: (p) => String(p || '').replace(/\/+/g, '/').replace(/^\/|\/$/g, '')
+  })
 });
 vm.runInContext(
-  source + '\nthis.api = { resolveInlineImages, extractCardImages, sectionCopyText, countDiaryChars, PALETTES, DEFAULT_SETTINGS, Composer, DiaryStreamView, parseDay, planAppend, entryTime };',
+  source + '\nthis.api = { resolveInlineImages, extractCardImages, sectionCopyText, sectionTimeLabel, countDiaryChars, PALETTES, DEFAULT_SETTINGS, Composer, DiaryStreamView, DiaryStore, parseDay, planAppend, planEdit, refOf, entryTime };',
   context
 );
-const { resolveInlineImages, extractCardImages, sectionCopyText, countDiaryChars, PALETTES, DEFAULT_SETTINGS, Composer, DiaryStreamView, parseDay, planAppend, entryTime } = context.api;
+const { resolveInlineImages, extractCardImages, sectionCopyText, sectionTimeLabel, countDiaryChars, PALETTES, DEFAULT_SETTINGS, Composer, DiaryStreamView, DiaryStore, parseDay, planAppend, planEdit, refOf, entryTime } = context.api;
 
 test('resolveInlineImages places inline images between paragraphs and appends voice notes at end', () => {
   const body = '第一段文字\n\n[[DS_IMG:img_2]]\n\n第二段文字\n\n[[DS_IMG:img_3]]\n\n第三段文字';
@@ -713,4 +720,118 @@ test('Composer autosize preserves scrollTop and scrollCaretIntoView positions en
   c.measureCaretY = () => ({ top: 900, height: 28 });
   c.scrollCaretIntoView(ta, { align: 'nearest', pos: 750 });
   assert.ok(wrap.scrollTop > 527 && wrap.scrollTop <= 1060);
+});
+
+test('backfill (buji) writes actual recorded timestamp into historical diary and preserves legacy entries', () => {
+  // 1. Daytime backfill into historical day writes full actual date + time
+  const target = new Date(2026, 10, 28, 12, 0);
+  const writtenAt = new Date(2026, 11, 1, 15, 20);
+  const t1 = entryTime(target, 4, writtenAt);
+  assert.deepEqual(JSON.parse(JSON.stringify(t1)), { time: '15:20', timeDate: '2026-12-01' });
+
+  const md = planAppend(null, '2026-11-28', { ...t1, sub: '补记 · 散步', body: '补写一段', tags: [] }, 'memos', 4);
+  assert.match(md, /^## 2026-12-01 15:20｜补记 · 散步$/m);
+  const s1 = parseDay('日记/2026-11-28.md', md, 4).sections[0];
+  assert.equal(s1.buji, true);
+  assert.equal(s1.recordedDate, '2026-12-01');
+  assert.equal(sectionTimeLabel(s1), '12月1日 15:20');
+
+  // Editing preserves actual backfill timestamp
+  const edited = planEdit(md, refOf(s1), { body: '修改后的补记', sub: '补记 · 散步更新', tags: [] }, 4);
+  assert.match(edited, /^## 2026-12-01 15:20｜补记 · 散步更新$/m);
+
+  // 2. Late-night backfill writes actual date + time and omits redundant 凌晨 pill on card
+  const lateWritten = new Date(2026, 11, 1, 2, 38);
+  const mdLate = planAppend(null, '2026-11-28', { ...entryTime(target, 4, lateWritten), sub: '补记', body: '凌晨补记', tags: [] }, 'memos', 4);
+  assert.match(mdLate, /^## 2026-12-01 02:38｜补记$/m);
+  const sLate = parseDay('日记/2026-11-28.md', mdLate, 4).sections[0];
+  assert.equal(sectionTimeLabel(sLate), '12月1日 02:38');
+  const view = Object.create(DiaryStreamView.prototype);
+  view.S = { q: '', tag: null, menu: null, editing: null, sheet: null };
+  view.plugin = { store: { resolve: (l) => l } };
+  const lateCardHtml = view.card(sLate);
+  assert.ok(lateCardHtml.includes('12月1日 02:38'));
+  assert.ok(lateCardHtml.includes('ds-buji-mark'));
+  assert.ok(!lateCardHtml.includes('ds-late'), 'buji card should not show redundant 凌晨 pill');
+
+  // 3. Cross-year backfill includes year in sectionTimeLabel
+  const crossMd = planAppend(
+    null,
+    '2026-12-28',
+    { ...entryTime(new Date(2026, 11, 28, 12, 0), 4, new Date(2027, 0, 3, 9, 15)), sub: '补记', body: '跨年补记', tags: [] },
+    'memos',
+    4
+  );
+  assert.match(crossMd, /^## 2027-01-03 09:15｜补记$/m);
+  const sCross = parseDay('日记/2026-12-28.md', crossMd, 4).sections[0];
+  assert.equal(sectionTimeLabel(sCross), '2027年1月3日 09:15');
+
+  // 4. Legacy bare-time buji remains readable and compatible
+  const legacy = parseDay('日记/2026-11-28.md', '# 2026-11-28 周六\n\n## 21:30｜补记\n旧补记内容\n', 4).sections[0];
+  assert.equal(legacy.buji, true);
+  assert.equal(sectionTimeLabel(legacy), '21:30');
+
+  // 5. Composer setBackdate + update shows target date without hardcoded 21:30 and previews actual timestamp
+  const metaEl = { innerHTML: '', querySelectorAll: () => [], classList: { toggle() {} } };
+  const hintEl = { textContent: '' };
+  const c = Object.create(Composer.prototype);
+  Object.assign(c, {
+    mode: 'new',
+    blocks: [{ id: 'b0', type: 'text', text: '补记一下' }],
+    atts: [],
+    tags: [],
+    sub: '',
+    when: null,
+    buji: false,
+    ta: { value: '补记一下' },
+    box: { classList: { toggle() {} } },
+    host: { dayStartHour: () => 4 },
+    renderQuickTags() {},
+    q: (sel) => (sel === '.ds-meta' ? metaEl : sel === '.ds-hint' ? hintEl : null)
+  });
+  c.setBackdate('2026-11-20');
+  assert.equal(c.buji, true);
+  assert.equal(c.state().buji, true);
+  assert.ok(metaEl.innerHTML.includes('补记 · 11月20日'), 'meta capsule should show target date');
+  assert.ok(!metaEl.innerHTML.includes('21:30'), 'meta capsule must not show hardcoded 21:30');
+  assert.ok(hintEl.textContent.includes('11月20日') && hintEl.textContent.includes('补记时间'));
+
+  // 6. previewNew targets historical file while writing current timestamp for buji
+  const pView = Object.create(DiaryStreamView.prototype);
+  pView.plugin = {
+    data: { settings: { dayStartHour: 4, sourceValue: 'memos' } },
+    store: {
+      pathFor: (d) => `日记/${d}.md`,
+      texts: new Map(),
+      attFolder: '附件',
+      ownedFor: () => []
+    }
+  };
+  const pv = pView.previewNew(c.state());
+  assert.equal(pv.path, '日记/2026-11-20.md');
+  assert.match(pv.mark, /^## \d{4}-\d{2}-\d{2} \d{2}:\d{2}｜补记\n补记一下$/);
+
+  // 7. DiaryStore.append targets historical file while stamping heading with recordedAt
+  const createdFiles = new Map();
+  const store = new DiaryStore(
+    {
+      vault: {
+        getAbstractFileByPath: (p) => createdFiles.get(p) || null,
+        create: async (p, content) => {
+          const f = Object.assign(new MockTFile(), { path: p, content });
+          createdFiles.set(p, f);
+          return f;
+        },
+        read: async (f) => f.content,
+        cachedRead: async (f) => f.content
+      }
+    },
+    () => ({ diaryFolder: '日记', attachmentFolder: '附件', dayStartHour: 4, sourceValue: 'memos' })
+  );
+  store.ensureFolder = async () => {};
+  store.emit = () => {};
+  return store.append(new Date(2026, 10, 20, 12, 0), { sub: '补记', body: '真实补记', tags: [] }, [], new Date(2026, 11, 1, 2, 48)).then((res) => {
+    assert.equal(res.path, '日记/2026-11-20.md');
+    assert.match(createdFiles.get('日记/2026-11-20.md').content, /^## 2026-12-01 02:48｜补记\n真实补记$/m);
+  });
 });
