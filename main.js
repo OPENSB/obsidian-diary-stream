@@ -4826,6 +4826,7 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
     __publicField(this, "editExitDialog", null);
     __publicField(this, "editExitBusy", false);
     __publicField(this, "visibleMonth", null);
+    __publicField(this, "calPreviewDate", null);
     __publicField(this, "lastScrollTop", 0);
     __publicField(this, "fabIdleTimer", 0);
     __publicField(this, "draftSaveTimer", 0);
@@ -5291,6 +5292,7 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
     this.root?.querySelector(".ds-fab")?.classList.toggle("is-hidden", !!next);
     if (!next) {
       if (prev === "write" && this.composer?.isDictating?.()) void this.composer.stopRec(true);
+      this.q(".ds-cal-preview")?.querySelectorAll?.("audio")?.forEach((a) => a.pause());
       this.root?.querySelector(".ds-backdrop")?.classList.remove("is-open");
       [".ds-write-sheet", ".ds-edit-sheet", ".ds-side", ".ds-atlas-sheet", ".ds-share-sheet", ".ds-reader-sheet"].forEach((sel) => {
         const el = this.q(sel);
@@ -5304,6 +5306,18 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
       this.composer?.renderQuickTags();
       this.renderWriteContextBanner();
       void this.composer?.autoFetchWeatherIfEnabled?.();
+    }
+    if (next === "cal") {
+      const allDays = this.store ? this.days() : [];
+      const hasDay = (dt) => !!dt && allDays.some((d) => d.date === dt && (d.sections || []).length > 0);
+      if (hasDay(this.S.date)) {
+        this.calPreviewDate = this.S.date;
+        this.S.month = this.S.date.slice(0, 7);
+      } else if (!hasDay(this.calPreviewDate) || (this.S.month && !this.calPreviewDate.startsWith(this.S.month))) {
+        this.calPreviewDate = this.pickCalPreviewDate(this.S.month) || this.pickCalPreviewDate();
+      }
+      if (this.store) this.renderMonth();
+      this.renderCalPreview();
     }
     if (next === "atlas") {
       this.renderHub();
@@ -5355,6 +5369,12 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
       const modal = new DiarySheetModal(this.app, this, sheetEl, {
         modalClass: isFullWrite ? "is-write-modal" : "is-bottom-modal",
         onEscape: () => {
+          if (next === "cal" && this.S.menu) {
+            this.S.menu = null;
+            this.renderStream();
+            this.syncOverlayScope();
+            return false;
+          }
           if (next === "write" && this.composer?.dismissTools()) return false;
           if (next === "edit") {
             if (this.editComposer?.dismissTools()) return false;
@@ -5370,6 +5390,11 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
           if (this.sheetModal !== modal) return;
           this.sheetModal = null;
           const wasEdit = this.S.sheet === "edit";
+          const wasCal = this.S.sheet === "cal";
+          if (wasCal) {
+            this.q(".ds-cal-preview")?.querySelectorAll?.("audio")?.forEach((a) => a.pause());
+            if (this.S.menu) this.S.menu = null;
+          }
           this.S.sheet = null;
           this.S.showCal = false;
           this.root?.toggleClass?.("show-cal", false);
@@ -5443,10 +5468,11 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
         </div>
         <aside class="ds-side ds-sheet-mobile">
           <div class="ds-sheet-handle ds-only-narrow"></div>
-          <div class="ds-sheet-head ds-only-narrow"><span class="ds-sheet-title">\u65F6\u5149\u8DB3\u8FF9</span><button type="button" class="ds-sheet-close" data-act="closesheet"><span data-icon="x"></span><span class="ds-sr-only">\u5173\u95ED</span></button></div>
+          <div class="ds-sheet-head ds-only-narrow"><span class="ds-sheet-title">\u65E5\u5386</span><button type="button" class="ds-sheet-close" data-act="closesheet"><span data-icon="x"></span><span class="ds-sr-only">\u5173\u95ED</span></button></div>
           <div class="ds-side-body">
-            <div class="ds-box"><div class="ds-stats"></div><div class="ds-heat"></div></div>
-            <div class="ds-box"><div class="ds-mcal"></div></div>
+            <div class="ds-box ds-heatbox"><div class="ds-stats"></div><div class="ds-heat"></div></div>
+            <div class="ds-box ds-calbox"><div class="ds-mcal"></div></div>
+            <div class="ds-cal-preview ds-only-narrow"></div>
             <div class="ds-box ds-only-wide"><h5>\u7B5B\u9009</h5><div class="ds-chips ds-filterlist"></div></div>
             <div class="ds-box ds-only-wide ds-moodbox" hidden><h5>\u5FC3\u60C5</h5><div class="ds-chips ds-moodlist"></div></div>
             <div class="ds-box ds-only-wide"><h5>\u6807\u7B7E</h5><div class="ds-taglist"></div></div>
@@ -6794,6 +6820,47 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
     const cell = this.root.classList.contains("is-narrow") ? 16 : 13;
     return Math.max(8, Math.min(26, Math.floor((width + 3) / (cell + 3))));
   }
+  pickCalPreviewDate(preferMonth = null) {
+    const all = (this.store ? this.days() : []).filter((d) => (d.sections || []).length > 0);
+    if (!all.length) return null;
+    const sorted = [...all].sort((a, b) => b.date.localeCompare(a.date));
+    const ym = preferMonth || this.S.month;
+    if (ym) {
+      const inMonth = sorted.find((d) => d.date.startsWith(ym));
+      if (inMonth) return inMonth.date;
+      if (preferMonth) return null;
+    }
+    return sorted[0].date;
+  }
+  renderCalPreview() {
+    const el = this.q(".ds-cal-preview");
+    if (!el) return;
+    el.querySelectorAll?.("audio")?.forEach((a) => a.pause());
+    const all = this.store ? this.days() : [];
+    if (!all.length) {
+      el.innerHTML = '<div class="ds-cal-empty">\u8FD8\u6CA1\u6709\u65E5\u8BB0</div>';
+      return;
+    }
+    const sel = this.calPreviewDate;
+    const day = sel ? all.find((d) => d.date === sel) : null;
+    if (!day || !(day.sections || []).length) {
+      const [y, m] = (this.S.month || "").split("-").map(Number);
+      const hint = y && m ? `${y} \u5E74 ${m} \u6708\u8FD8\u6CA1\u6709\u65E5\u8BB0` : "\u70B9\u9009\u4E0A\u65B9\u5E26\u6570\u5B57\u7684\u65E5\u671F\u67E5\u770B\u5F53\u5929\u65E5\u8BB0";
+      el.innerHTML = `<div class="ds-cal-empty">${esc(hint)}</div>`;
+      return;
+    }
+    const dt = parseYmd(day.date);
+    const todayLog = logicalDate(/* @__PURE__ */ new Date(), this.settings.dayStartHour);
+    const isToday = day.date === todayLog;
+    const wd = `\u661F\u671F${"\u65E5\u4E00\u4E8C\u4E09\u56DB\u4E94\u516D"[dt.getDay()]}`;
+    const coverPath = this.plugin?.data?.dayCovers?.[day.date];
+    const coverRes = coverPath ? this.store?.resolve?.(coverPath, day.path) : null;
+    const coverHtml = coverRes?.url ? `<button type="button" class="ds-day-cover" data-cover-date="${esc(day.date)}" data-cover-path="${esc(coverRes.path)}" data-cover-url="${esc(coverRes.url)}"><img loading="lazy" decoding="async" alt="" src="${esc(coverRes.url)}"></button>` : "";
+    const cardsHtml = day.sections.map((s, i) => this.card(s, i === day.sections.length - 1 ? day.dayTags || [] : [], { unclamped: true })).join("");
+    el.innerHTML = `<div class="ds-cal-phead"><span class="ds-cal-pdate">${dt.getMonth() + 1}\u6708${dt.getDate()}\u65E5</span><span class="ds-cal-pwd">${wd}${isToday ? " \xB7 \u4ECA\u5929" : ""} \xB7 ${day.sections.length} \u7BC7</span><div class="ds-cal-pacts">${!isToday ? `<button type="button" class="ds-day-buji" data-bujiday="${day.date}">+ \u8865\u8BB0</button>` : ""}<button type="button" class="ds-cal-jump" data-caljump="${day.date}">\u5B9A\u4F4D\u4E3B\u5217\u8868 \u203A</button></div></div>${coverHtml}${cardsHtml}`;
+    this.icons(el);
+    this.wireMedia(el);
+  }
   renderHeat() {
     const by = {};
     const days = this.days();
@@ -6802,6 +6869,7 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
     const Q = (p) => sizes[Math.floor((sizes.length - 1) * p)] || 0;
     const lv = (n) => n === 0 ? 0 : n <= Q(0.33) ? 1 : n <= Q(0.7) ? 2 : 3;
     const today = logicalDate(/* @__PURE__ */ new Date(), this.settings.dayStartHour);
+    const selDate = this.S?.sheet === "cal" ? (this.calPreviewDate || this.S.date) : this.S?.date;
     const end = parseYmd([today, days[0]?.date || today].sort().pop()), weeks = this.heatWeeks();
     const start = new Date(end);
     start.setDate(end.getDate() - end.getDay() - 7 * (weeks - 1));
@@ -6810,7 +6878,7 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
     let cells = "";
     for (let d = new Date(start); d <= last; d.setDate(d.getDate() + 1)) {
       const k2 = ymd(d), n = by[k2] || 0;
-      cells += `<button type="button" class="ds-hc l${lv(n)}${this.S.date === k2 ? " is-sel" : ""}${k2 === today ? " is-today" : ""}" ${n ? `data-date="${k2}"` : "disabled"} aria-label="${k2}${n ? " \xB7 " + (n / 1024).toFixed(1) + "KB" : ""}" title="${k2}"></button>`;
+      cells += `<button type="button" class="ds-hc l${lv(n)}${selDate === k2 ? " is-sel" : ""}${k2 === today ? " is-today" : ""}" ${n ? `data-date="${k2}"` : "disabled"} aria-label="${k2}${n ? " \xB7 " + (n / 1024).toFixed(1) + "KB" : ""}" title="${k2}"></button>`;
     }
     const heat = this.q(".ds-heat");
     if (!heat) return;
@@ -6893,10 +6961,11 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
     let h = `<div class="ds-mhd"><button type="button" class="clickable-icon" data-mnav="-1"><span data-icon="chevron-left"></span><span class="ds-sr-only">\u4E0A\u4E2A\u6708</span></button><b>${y} \u5E74 ${m} \u6708${monthTotal ? ` <span class="ds-mhd-cnt">${monthTotal} \u7BC7</span>` : ""}</b><button type="button" class="clickable-icon" data-mnav="1"><span data-icon="chevron-right"></span><span class="ds-sr-only">\u4E0B\u4E2A\u6708</span></button></div><div class="ds-mgrid">`;
     h += "\u65E5\u4E00\u4E8C\u4E09\u56DB\u4E94\u516D".split("").map((w) => `<span class="ds-w">${w}</span>`).join("");
     for (let i = 0; i < first.getDay(); i++) h += "<span></span>";
+    const selDate = this.S?.sheet === "cal" ? (this.calPreviewDate || this.S.date) : this.S?.date;
     for (let d = 1; d <= n; d++) {
       const k2 = `${y}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
       const cnt = countByDate.get(k2) || 0;
-      h += cnt ? `<button type="button" class="ds-md is-has${this.S.date === k2 ? " is-sel" : ""}" data-date="${k2}"><span>${d}</span><i class="ds-md-cnt">${cnt}</i></button>` : `<span class="ds-md">${d}</span>`;
+      h += cnt ? `<button type="button" class="ds-md is-has${selDate === k2 ? " is-sel" : ""}" data-date="${k2}"><span>${d}</span><i class="ds-md-cnt">${cnt}</i></button>` : `<span class="ds-md">${d}</span>`;
     }
     const el = this.q(".ds-mcal");
     if (!el) return;
@@ -6904,7 +6973,7 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
     this.icons(el);
   }
   /** dayTags：当天只在属性里的标签，放在这一天最下面那张卡片里（不放在卡片外面） */
-  card(s, dayTags = []) {
+  card(s, dayTags = [], opts = {}) {
     const key = `${s.path}#${s.idx}`;
     const long = s.text.length > 150 || s.hasImg && s.text.length > 75 || s.content.split("\n").length > 8;
     const wText = formatWeatherLabel(s.weather);
@@ -6930,15 +6999,15 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
       if (this.searchModal?.open) return `<article class="ds-card is-editing ds-inline-edit" data-key="${esc(key)}"><header class="ds-chead">${when}</header>${sub}<div class="ds-tags">${tags.map((tag) => `<span class="ds-tag">#${esc(tag)}</span>`).join("")}</div><div class="ds-edhost"></div></article>`;
       return `<article class="ds-card is-editing" data-key="${esc(key)}"><div class="ds-edhost"></div></article>`;
     }
+    const showClamp = long && !this.searchModal?.open && !opts.unclamped;
     const rendered = highlight(renderMarkdown(s.content, ctx), this.S.q);
-    const cardImgs = long && !this.searchModal?.open ? extractCardImages(rendered) : [];
+    const cardImgs = showClamp ? extractCardImages(rendered) : [];
     let stripHtml = "";
     if (cardImgs.length) {
       const shown = cardImgs.slice(0, 3);
       const extraCnt = cardImgs.length - 3;
       stripHtml = `<div class="ds-collapsed-strip cnt-${shown.length}">${shown.map((img, i) => `<button type="button" class="ds-strip-thumb" data-strip-idx="${i}"><img loading="lazy" decoding="async" alt="" src="${img.url}" data-path="${img.path}">${i === 2 && extraCnt > 0 ? `<span class="ds-strip-more">+${extraCnt}</span>` : ""}</button>`).join("")}</div>`;
     }
-    const showClamp = long && !this.searchModal?.open;
     const charCnt = showClamp ? countDiaryChars(s.text || s.content || "") : 0;
     const moreLabel = charCnt > 0 ? `\u7EE7\u7EED\u9605\u8BFB \xB7 ${charCnt} \u5B57` : "\u7EE7\u7EED\u9605\u8BFB";
     const hasFoot = tags.length || showClamp;
@@ -7028,6 +7097,7 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
         }
       }
     }
+    if (this.S.sheet === "cal") this.renderCalPreview();
   }
   wireMedia(el) {
     el.querySelectorAll(".ds-voice").forEach((v) => {
@@ -7172,6 +7242,7 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
     if (a?.classList.contains("ds-itag")) {
       e.preventDefault();
       this.S.tag = this.S.tag === a.dataset.tag ? null : a.dataset.tag;
+      if (this.S.sheet === "cal" || this.S.sheet === "atlas" || this.S.sheet === "reader") this.setSheet(null);
       this.renderAll();
       return;
     }
@@ -7179,6 +7250,7 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
       e.preventDefault();
       const card = a.closest(".ds-card");
       const s = card ? this.section(card.dataset.key) : null;
+      if (this.S.sheet === "cal") this.setSheet(null);
       void this.app.workspace.openLinkText(a.dataset.href, s?.path || "", true);
       return;
     }
@@ -7735,6 +7807,7 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
     }
     if (t.dataset.delkey) {
       this.S.menu = null;
+      if (this.S.sheet === "cal") this.setSheet(null);
       this.S.confirm = t.dataset.delkey;
       this.renderStream();
       this.renderConfirm();
@@ -7744,6 +7817,7 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
     if (t.dataset.openkey) {
       const s = this.section(t.dataset.openkey);
       this.S.menu = null;
+      if (this.S.sheet === "cal") this.setSheet(null);
       this.renderStream();
       this.syncOverlayScope();
       const f = s && this.store.fileAt(s.path);
@@ -7840,7 +7914,7 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
       const v = t.dataset.moodchip;
       this.S.mood = this.S.mood === v ? null : v;
       this.S.limit = 30;
-      if (this.S.sheet === "atlas") this.setSheet(null);
+      if (this.S.sheet === "atlas" || this.S.sheet === "cal") this.setSheet(null);
       this.renderAll();
       this.toTop();
       return;
@@ -7849,15 +7923,32 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
       const v = t.dataset.tagchip ?? t.dataset.tag;
       this.S.tag = this.S.tag === v ? null : v;
       this.S.limit = 30;
-      if (this.S.sheet === "atlas" || this.S.sheet === "reader") this.setSheet(null);
+      if (this.S.sheet === "atlas" || this.S.sheet === "reader" || this.S.sheet === "cal") this.setSheet(null);
+      this.renderAll();
+      this.toTop();
+      return;
+    }
+    if (t.dataset.caljump) {
+      this.S.date = t.dataset.caljump;
+      this.S.limit = 30;
+      if (this.S.sheet === "cal") this.setSheet(null);
       this.renderAll();
       this.toTop();
       return;
     }
     if (t.dataset.date) {
+      if (this.S.sheet === "cal") {
+        this.calPreviewDate = t.dataset.date;
+        const ym = t.dataset.date.slice(0, 7);
+        if (ym && this.S.month !== ym) this.S.month = ym;
+        this.renderMonth();
+        this.renderHeat();
+        this.renderCalPreview();
+        return;
+      }
       this.S.date = this.S.date === t.dataset.date ? null : t.dataset.date;
       this.S.limit = 30;
-      if (this.S.sheet === "cal" || this.S.sheet === "atlas" || this.S.sheet === "reader") this.setSheet(null);
+      if (this.S.sheet === "atlas" || this.S.sheet === "reader") this.setSheet(null);
       this.renderAll();
       this.toTop();
       return;
@@ -7865,7 +7956,12 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
     if (t.dataset.mnav) {
       const [y, m] = this.S.month.split("-").map(Number);
       this.S.month = ymd(new Date(y, m - 1 + Number(t.dataset.mnav), 1)).slice(0, 7);
+      if (this.S.sheet === "cal") this.calPreviewDate = this.pickCalPreviewDate(this.S.month);
       this.renderMonth();
+      if (this.S.sheet === "cal") {
+        this.renderHeat();
+        this.renderCalPreview();
+      }
       return;
     }
   }

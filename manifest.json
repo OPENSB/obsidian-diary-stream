@@ -1,7 +1,7 @@
 {
   "id": "diary-stream",
   "name": "日记流",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "minAppVersion": "1.4.0",
   "description": "把日记文件夹当数据库的 memos 式时间线：离线语音转文字、心情天气、年鉴画架、线索胶囊、分享长图与本地语义 AI 回顾。",
   "author": "goo",

@@ -860,3 +860,70 @@ test('backfill (buji) writes actual recorded timestamp into historical diary and
     assert.match(createdFiles.get('日记/2026-11-20.md').content, /^## 2026-12-01 02:48｜补记\n真实补记$/m);
   });
 });
+
+test('mobile calendar sheet previews clicked dates inline without closing or mutating stream filter, and supports explicit jump', async () => {
+  const daysData = [
+    {
+      date: '2026-12-30',
+      path: '日记/2026-12-30.md',
+      size: 600,
+      dayTags: [],
+      sections: [{ idx: 0, date: '2026-12-30', path: '日记/2026-12-30.md', time: '11:49', sub: '', content: '三十日完整长日记内容'.repeat(30), text: '三十日完整长日记内容'.repeat(30), tagLine: ['日常'], tags: ['日常'], late: false, buji: false, hasImg: false, hasVoice: false }]
+    },
+    {
+      date: '2026-12-28',
+      path: '日记/2026-12-28.md',
+      size: 320,
+      dayTags: [],
+      sections: [{ idx: 0, date: '2026-12-28', path: '日记/2026-12-28.md', time: '21:10', sub: '', content: '二十八日日记正文', text: '二十八日日记正文', tagLine: [], tags: [], late: false, buji: false, hasImg: false, hasVoice: false }]
+    }
+  ];
+  const previewEl = { innerHTML: '', querySelectorAll: () => [] };
+  const mcalEl = { innerHTML: '', querySelectorAll: () => [] };
+  const view = new DiaryStreamView(null, { data: { settings: { dayStartHour: 4 } } });
+  view.plugin.store = { list: () => daysData, resolve: () => null };
+  view.S.sheet = 'cal';
+  view.S.month = '2026-12';
+  view.S.date = null;
+  view.calPreviewDate = '2026-12-30';
+  view.q = (sel) => sel === '.ds-cal-preview' ? previewEl : sel === '.ds-mcal' ? mcalEl : null;
+  view.icons = () => {};
+  view.wireMedia = () => {};
+  view.renderHeat = () => {};
+  let closed = 0, renderedAll = 0, toTopCalls = 0;
+  view.setSheet = (v) => { view.S.sheet = v; if (!v) closed++; };
+  view.renderAll = () => { renderedAll++; };
+  view.toTop = () => { toTopCalls++; };
+
+  // 1. Clicking another date inside calendar sheet updates inline preview directly without closing sheet or mutating S.date
+  const clickBtn = (dataset) => ({
+    closest: (sel) => sel === 'button' ? { dataset, classList: { contains: () => false }, closest: () => null } : null
+  });
+  await view.onClick({ target: clickBtn({ date: '2026-12-28' }) });
+  assert.equal(view.S.sheet, 'cal', 'calendar sheet must stay open when picking a date');
+  assert.equal(closed, 0);
+  assert.equal(view.S.date, null, 'main stream date filter must stay untouched while browsing calendar');
+  assert.equal(view.calPreviewDate, '2026-12-28');
+  assert.ok(previewEl.innerHTML.includes('二十八日日记正文'));
+  assert.ok(previewEl.innerHTML.includes('data-caljump="2026-12-28"'));
+  assert.ok(mcalEl.innerHTML.includes('class="ds-md is-has is-sel" data-date="2026-12-28"'));
+
+  // 2. Long entry in calendar preview renders unclamped (full text directly scrollable without ds-more)
+  await view.onClick({ target: clickBtn({ date: '2026-12-30' }) });
+  assert.ok(previewEl.innerHTML.includes('三十日完整长日记内容'));
+  assert.ok(!previewEl.innerHTML.includes('is-clamped'), 'calendar preview cards should render full text unclamped');
+  assert.ok(!previewEl.innerHTML.includes('class="ds-more"'));
+
+  // 3. Switching to an empty month clears preview cleanly with month hint
+  await view.onClick({ target: clickBtn({ mnav: '-1' }) });
+  assert.equal(view.S.month, '2026-11');
+  assert.equal(view.calPreviewDate, null);
+  assert.ok(previewEl.innerHTML.includes('2026 年 11 月还没有日记'));
+
+  // 4. Explicit jump button closes calendar sheet and filters main stream to that day
+  await view.onClick({ target: clickBtn({ caljump: '2026-12-28' }) });
+  assert.equal(view.S.sheet, null);
+  assert.equal(view.S.date, '2026-12-28');
+  assert.equal(renderedAll, 1);
+  assert.equal(toTopCalls, 1);
+});

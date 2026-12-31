@@ -1,6 +1,6 @@
 {
   "name": "obsidian-diary-stream",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "private": true,
   "description": "Obsidian diary stream personal test build",
   "scripts": {
