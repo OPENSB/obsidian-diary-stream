@@ -78,6 +78,77 @@ function countDiaryChars(text) {
   if (!text) return 0;
   return String(text).replace(/\[\[DS_IMG:[^\]]+\]\]/g, "").replace(/\s+/g, "").length;
 }
+var MOOD_PRESETS = [
+  "\u5E73\u9759", "\u5F00\u5FC3", "\u5145\u5B9E", "\u6109\u60A6", "\u677E\u5F1B", "\u7075\u611F",
+  "\u4E13\u6CE8", "\u671F\u5F85", "\u611F\u52A8", "\u91CA\u7136", "\u601D\u8003", "\u7EA0\u7ED3",
+  "\u75B2\u60EB", "\u7126\u8651", "\u70E6\u8E81", "\u59D4\u5C48", "\u4F4E\u843D", "\u6000\u5FF5"
+];
+function cleanMetaText(s, maxLen = 40) {
+  return String(s || "").replace(/[\r\n\xB7|｜]+/g, " ").replace(/\s+/g, " ").trim().slice(0, maxLen);
+}
+function normalizeMood(m) {
+  return cleanMetaText(m, 12);
+}
+function normalizeWeather(w) {
+  if (!w || typeof w !== "object") return null;
+  const city = cleanMetaText(w.city || "", 60);
+  const condition = cleanMetaText(w.condition || "", 20);
+  const rawT = w.temperature;
+  const hasT = rawT !== "" && rawT !== null && rawT !== void 0 && Number.isFinite(Number(rawT));
+  const numT = hasT ? Math.round(Number(rawT)) : null;
+  const temperature = numT !== null && numT >= -100 && numT <= 70 ? numT : null;
+  if (!city && !condition && temperature === null) return null;
+  const out = { city, condition, temperature };
+  if (w.manual === true) out.manual = true;
+  if (typeof w.observedAt === "string" && w.observedAt) out.observedAt = w.observedAt;
+  return out;
+}
+function formatWeatherLabel(w) {
+  const nw = normalizeWeather(w);
+  if (!nw) return "";
+  const temp = Number.isFinite(nw.temperature) ? `${Math.round(nw.temperature)}\xB0` : "";
+  return [nw.city, nw.condition, temp].filter(Boolean).join(" ");
+}
+function formatEntryMetaLine(mood, weather) {
+  const m = normalizeMood(mood);
+  const w = normalizeWeather(weather);
+  const parts = [];
+  if (m) parts.push(`\u5FC3\u60C5\uFF1A${m}`);
+  if (w?.city) parts.push(`\u5730\u70B9\uFF1A${w.city}`);
+  const wt = [w?.condition || "", Number.isFinite(w?.temperature) ? `${Math.round(w.temperature)}\xB0` : ""].filter(Boolean).join(" ");
+  if (wt) parts.push(`\u5929\u6C14\uFF1A${wt}`);
+  return parts.length ? `> ${parts.join(" \xB7 ")}` : "";
+}
+function parseEntryMetaLine(line) {
+  const m = String(line || "").match(/^\s*>\s*((?:\u5FC3\u60C5|\u5730\u70B9|\u5929\u6C14)\uFF1A.+)$/);
+  if (!m) return null;
+  const segs = m[1].split(/\s*\xB7\s*/).filter(Boolean);
+  if (!segs.length) return null;
+  let mood = "";
+  let city = "";
+  let condition = "";
+  let temperature = null;
+  for (const seg of segs) {
+    const kv = seg.match(/^(\u5FC3\u60C5|\u5730\u70B9|\u5929\u6C14)\uFF1A(.*)$/);
+    if (!kv) return null;
+    const key = kv[1], val = kv[2].trim();
+    if (key === "\u5FC3\u60C5") mood = normalizeMood(val);
+    else if (key === "\u5730\u70B9") city = cleanMetaText(val, 60);
+    else if (key === "\u5929\u6C14") {
+      const tm = val.match(/(-?\d+(?:\.\d+)?)\s*(?:\xB0C?|\u2103)?$/);
+      if (tm) {
+        const n = Math.round(Number(tm[1]));
+        if (Number.isFinite(n) && n >= -100 && n <= 70) temperature = n;
+        condition = cleanMetaText(val.slice(0, tm.index), 20);
+      } else {
+        condition = cleanMetaText(val, 20);
+      }
+    }
+  }
+  const weather = normalizeWeather({ city, condition, temperature });
+  if (!mood && !weather) return null;
+  return { mood, weather };
+}
 var okTag = (t) => !!t && !/^[\d\/_-]+$/.test(t);
 var normTag = (t) => t.trim().replace(/^#+/, "").replace(/[\s,，;；]+/g, "-").replace(/^-+|-+$/g, "");
 function isTagLine(l) {
@@ -208,7 +279,20 @@ function parseDay(path, text, dayStartHour = 4) {
       if (body[k2 - 1].trim()) tagLine.unshift(...scanTags(body[k2 - 1]));
       k2--;
     }
-    const content = body.slice(0, k2).join("\n").replace(/^\s*\n/, "").trimEnd();
+    let bodyFrom = 0;
+    while (bodyFrom < k2 && !body[bodyFrom].trim()) bodyFrom++;
+    let mood = "", weather = null, hasMetaLine = false;
+    if (bodyFrom < k2) {
+      const parsedMeta = parseEntryMetaLine(body[bodyFrom]);
+      if (parsedMeta) {
+        mood = parsedMeta.mood;
+        weather = parsedMeta.weather;
+        hasMetaLine = true;
+        bodyFrom++;
+        if (bodyFrom < k2 && !body[bodyFrom].trim()) bodyFrom++;
+      }
+    }
+    const content = body.slice(hasMetaLine ? bodyFrom : 0, k2).join("\n").replace(/^\s*\n/, "").trimEnd();
     let time = null, timeDate = null, sub = "";
     if (r.hdr) {
       const h = r.hdr.replace(/^##\s+/, "").trim();
@@ -250,6 +334,9 @@ function parseDay(path, text, dayStartHour = 4) {
       allTags: [],
       late: !!(time && +time.slice(0, 2) < dayStartHour),
       buji: /补记/.test(sub),
+      mood,
+      weather,
+      hasMetaLine,
       embeds,
       hasImg: embeds.some((e) => IMG_EXT.test(e)),
       hasVoice: embeds.some((e) => AUD_EXT.test(e)),
@@ -284,11 +371,16 @@ function headerFor(time, sub, timeDate = null) {
 function sectionLines(e, headless = false) {
   const out = [];
   if (!headless) out.push(headerFor(e.time, e.sub, e.timeDate));
-  const body = e.body.replace(/\r\n|\r/g, "\n").replace(/\s+$/, "");
-  if (body) out.push(...body.split("\n"));
-  const tags = dedupe(e.tags.map(normTag).filter(okTag));
-  if (tags.length) {
+  const metaLine = formatEntryMetaLine(e.mood, e.weather);
+  const body = (e.body || "").replace(/\r\n|\r/g, "\n").replace(/\s+$/, "");
+  if (metaLine) {
+    out.push(metaLine);
     if (body) out.push("");
+  }
+  if (body) out.push(...body.split("\n"));
+  const tags = dedupe((e.tags || []).map(normTag).filter(okTag));
+  if (tags.length) {
+    if (body || metaLine) out.push("");
     out.push(tags.map((t) => "#" + t).join(" "));
   }
   return out;
@@ -318,15 +410,30 @@ function replaceSection(text, ref, e, dayStartHour = 4) {
   if (s.hdr) out.push(cleanSub(e.sub) === s.sub ? s.hdr : headerFor(s.time, e.sub || (s.time ? "" : s.sub), s.timeDate));
   let k2 = old.length;
   while (k2 > bodyStartOff && (isTagLine(old[k2 - 1]) || !old[k2 - 1].trim())) k2--;
-  const oldBodyLines = old.slice(bodyStartOff, k2);
-  const newBody = e.body.replace(/\r\n|\r/g, "\n").replace(/\s+$/, "");
+  let oldBodyStart = bodyStartOff;
+  if (s.hasMetaLine) {
+    while (oldBodyStart < k2 && !old[oldBodyStart].trim()) oldBodyStart++;
+    if (oldBodyStart < k2 && parseEntryMetaLine(old[oldBodyStart])) {
+      oldBodyStart++;
+      if (oldBodyStart < k2 && !old[oldBodyStart].trim()) oldBodyStart++;
+    }
+  }
+  const oldBodyLines = old.slice(oldBodyStart, k2);
+  const nextMood = e.mood === void 0 ? s.mood : e.mood;
+  const nextWeather = e.weather === void 0 ? s.weather : e.weather;
+  const metaLine = formatEntryMetaLine(nextMood, nextWeather);
+  const newBody = (e.body || "").replace(/\r\n|\r/g, "\n").replace(/\s+$/, "");
   const bodyLines = newBody === s.content ? oldBodyLines : newBody ? newBody.split("\n") : [];
-  out.push(...bodyLines);
-  const tags = dedupe(e.tags.map(normTag).filter(okTag));
-  const sameTags = tags.length === s.tagLine.length && tags.every((t, i) => t === s.tagLine[i]);
-  if (sameTags && s.tagLine.length && newBody === s.content) out.push(...old.slice(k2));
-  else if (tags.length) {
+  if (metaLine) {
+    out.push(metaLine);
     if (bodyLines.length) out.push("");
+  }
+  out.push(...bodyLines);
+  const tags = dedupe((e.tags || []).map(normTag).filter(okTag));
+  const sameTags = tags.length === s.tagLine.length && tags.every((t, i) => t === s.tagLine[i]);
+  if (sameTags && s.tagLine.length && newBody === s.content && !metaLine && !s.hasMetaLine) out.push(...old.slice(k2));
+  else if (tags.length) {
+    if (bodyLines.length || metaLine) out.push("");
     out.push(tags.map((t) => "#" + t).join(" "));
   }
   if (!s.hdr && !out.length) out.push("");
@@ -552,6 +659,1294 @@ function highlight(html, q) {
   return html.replace(/>([^<]+)</g, (_m, t) => ">" + t.replace(re, (x) => `<mark class="ds-search">${x}</mark>`) + "<");
 }
 
+// src/tinyasr.ts
+var import_obsidian_asr = require("obsidian");
+var TINYASR_DB_NAME = "diary-stream-tinyasr-v1";
+var TINYASR_DB_STORE = "assets";
+var TINYASR_WASM_MIRRORS = [
+  "https://raw.githubusercontent.com/dkaraush/tinyasr/main/web/",
+  "https://dkaraush.github.io/tinyasr/web/"
+];
+var TINYASR_MODEL_MIRRORS = [
+  "https://raw.githubusercontent.com/dkaraush/tinyasr/main/models/",
+  "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/"
+];
+var TINYASR_MODEL_SPECS = [
+  { key: "zh.tzf", remote: "zh.tzf.gz", approxBytes: 37248441, label: "\u4E2D\u6587\u8BED\u97F3\u6A21\u578B" },
+  { key: "silero_vad.onnx", remote: "silero_vad.onnx.gz", approxBytes: 1936861, label: "\u8BED\u97F3\u6D3B\u52A8\u68C0\u6D4B (VAD)" },
+  { key: "tinypar.tpar", remote: "tinypar.tpar.gz", approxBytes: 714848, label: "\u81EA\u52A8\u5206\u6BB5\u6A21\u578B" }
+];
+var TINYASR_WASM_APPROX_BYTES = 885977;
+var TINYASR_LANGUAGES = [
+  ["zh", "\u7B80\u4F53\u4E2D\u6587"],
+  ["zh-Hant", "\u7E41\u9AD4\u4E2D\u6587"]
+];
+function normalizeTinyAsrLang(lang) {
+  return lang === "zh-Hant" ? "zh-Hant" : "zh-Hans";
+}
+function isCjkOrChinesePunctChar(ch) {
+  if (!ch) return false;
+  const v = ch.codePointAt(0);
+  return v >= 19968 && v <= 40959 || v >= 13312 && v <= 19903 || v >= 12288 && v <= 12351 || v >= 65280 && v <= 65519 || v >= 8192 && v <= 8303;
+}
+function joinTinyAsrWords(words, previousChar = null) {
+  if (!Array.isArray(words) || !words.length) return "";
+  let output = "";
+  let lastChar = previousChar;
+  for (const word of words) {
+    const txt = typeof word?.text === "string" ? word.text : "";
+    if (!txt) continue;
+    if (txt === "\n" || txt === "\n\n") {
+      output += txt;
+      lastChar = "\n";
+      continue;
+    }
+    const nextFirst = Array.from(txt)[0];
+    if (lastChar && lastChar !== "\n" && lastChar !== " " && !word.join && nextFirst && !(isCjkOrChinesePunctChar(lastChar) && isCjkOrChinesePunctChar(nextFirst))) {
+      output += " ";
+    }
+    output += txt;
+    const chars = Array.from(txt);
+    if (chars.length) lastChar = chars[chars.length - 1];
+  }
+  return output;
+}
+var TinyASRTranscriptAssembler = class {
+  constructor() {
+    __publicField(this, "committedWords", []);
+    __publicField(this, "replacedWords", null);
+    __publicField(this, "openWords", []);
+    __publicField(this, "tailWords", []);
+  }
+  apply(events) {
+    if (!Array.isArray(events)) return;
+    for (const ev of events) {
+      if (!ev || typeof ev !== "object") continue;
+      if (ev.type === "commit") {
+        if (Array.isArray(ev.words) && ev.words.length) this.committedWords.push(...ev.words);
+        this.openWords = [];
+        this.tailWords = [];
+      } else if (ev.type === "replace") {
+        this.replacedWords = Array.isArray(ev.words) ? ev.words : [];
+        this.openWords = [];
+        this.tailWords = [];
+      } else if (ev.type === "partial") {
+        this.openWords = Array.isArray(ev.open) ? ev.open : [];
+        this.tailWords = Array.isArray(ev.tail) ? ev.tail : [];
+      }
+    }
+  }
+  snapshot() {
+    const committed = joinTinyAsrWords(this.committedWords, null);
+    const committedLast = committed ? Array.from(committed).pop() : null;
+    const open = joinTinyAsrWords(this.openWords, committedLast);
+    const openLast = open ? Array.from(open).pop() : committedLast;
+    const tail = joinTinyAsrWords(this.tailWords, openLast);
+    const formattedFinalText = this.replacedWords !== null ? joinTinyAsrWords(this.replacedWords, null) : null;
+    const liveUncommitted = open + tail;
+    const fullText = formattedFinalText && formattedFinalText.length ? formattedFinalText : committed + liveUncommitted;
+    return {
+      committed,
+      open,
+      tail,
+      liveUncommitted,
+      formattedFinalText,
+      fullText,
+      isEmpty: !committed && !open && !tail && !(formattedFinalText && formattedFinalText.length)
+    };
+  }
+};
+var InlineDictationTextSync = class {
+  constructor() {
+    __publicField(this, "baseText", "");
+    __publicField(this, "syncedCommitted", "");
+    __publicField(this, "liveTail", "");
+    __publicField(this, "lastAppliedText", "");
+    __publicField(this, "userEdited", false);
+    __publicField(this, "needsLeadingBreak", false);
+  }
+  begin(currentText = "") {
+    const text = String(currentText || "");
+    this.baseText = text;
+    this.syncedCommitted = "";
+    this.liveTail = "";
+    this.lastAppliedText = text;
+    this.userEdited = false;
+    this.needsLeadingBreak = !!text.trim() && !text.endsWith("\n");
+  }
+  apply(snap, currentText = "", isFinal = false) {
+    const current = String(currentText || "");
+    if (this.lastAppliedText && current !== this.lastAppliedText) {
+      this.userEdited = true;
+    }
+    const formatted = typeof snap?.formattedFinalText === "string" ? snap.formattedFinalText.trim() : "";
+    if (isFinal && !this.userEdited && formatted) {
+      const merged = InlineDictationTextSync.merge(this.baseText, formatted);
+      this.syncedCommitted = snap.committed || "";
+      this.liveTail = "";
+      this.lastAppliedText = merged;
+      this.needsLeadingBreak = false;
+      return { text: merged, changed: merged !== current };
+    }
+    let working = current;
+    if (this.liveTail && working.endsWith(this.liveTail)) {
+      working = working.slice(0, working.length - this.liveTail.length);
+    } else if (this.liveTail) {
+      this.userEdited = true;
+    }
+    const committed = snap?.committed || "";
+    const newCommitted = committed.startsWith(this.syncedCommitted)
+      ? committed.slice(this.syncedCommitted.length)
+      : "";
+    const nextLiveTail = isFinal ? "" : (snap?.liveUncommitted || "");
+    const incoming = newCommitted + nextLiveTail;
+    if (incoming) {
+      if (this.needsLeadingBreak && working.trim()) {
+        if (!working.endsWith("\n")) working += "\n\n";
+        this.needsLeadingBreak = false;
+      }
+      const cleanedIncoming = !working || working.endsWith("\n") || working.endsWith(" ")
+        ? incoming.replace(/^ +/, "")
+        : incoming;
+      const cleanedTail = newCommitted ? nextLiveTail : cleanedIncoming;
+      working += cleanedIncoming;
+      this.liveTail = cleanedTail;
+    } else {
+      this.liveTail = "";
+    }
+    if (newCommitted) this.syncedCommitted = committed;
+    this.lastAppliedText = working;
+    return { text: working, changed: working !== current };
+  }
+  static merge(base, live) {
+    if (!String(base || "").trim()) return live;
+    if (base.endsWith("\n")) return base + live;
+    return base + "\n\n" + live;
+  }
+};
+function computePcmRmsDb(samples) {
+  if (!samples || !samples.length) return -60;
+  let sum = 0;
+  for (let i = 0; i < samples.length; i++) sum += samples[i] * samples[i];
+  const rms = Math.sqrt(sum / samples.length);
+  return rms > 1e-6 ? Math.max(-60, Math.min(0, 20 * Math.log10(rms))) : -60;
+}
+function resampleTo16kChunk(input, state, inputSampleRate) {
+  const ratio = inputSampleRate / 16000;
+  const n = input.length;
+  if (!n) return new Float32Array(0);
+  if (Math.abs(ratio - 1) < 1e-4) return Float32Array.from(input);
+  const x = new Float32Array(n);
+  for (let j = 0; j < n; j++) {
+    const a = j > 0 ? input[j - 1] : state.p;
+    const b = input[j];
+    const d = j + 1 < n ? input[j + 1] : input[j];
+    x[j] = ratio >= 2 ? (a + b + d) / 3 : b;
+  }
+  let t = state.t;
+  const out = [];
+  while (t < n - 1) {
+    const k = Math.floor(t);
+    const f = t - k;
+    const a = k < 0 ? state.q : x[k];
+    out.push(a + (x[k + 1] - a) * f);
+    t += ratio;
+  }
+  state.t = t - n;
+  state.p = input[n - 1];
+  state.q = x[n - 1];
+  return Float32Array.from(out);
+}
+async function gunzipArrayBuffer(buf) {
+  const bytes = new Uint8Array(buf, 0, Math.min(2, buf.byteLength));
+  if (bytes.length < 2 || bytes[0] !== 31 || bytes[1] !== 139) return buf;
+  if (typeof DecompressionStream !== "function") {
+    throw new Error("\u5F53\u524D\u73AF\u5883\u4E0D\u652F\u6301 gzip \u89E3\u538B");
+  }
+  return new Response(new Blob([buf]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
+}
+function formatBytesMB(bytes) {
+  return `${(Math.max(0, Number(bytes) || 0) / (1024 * 1024)).toFixed(1)} MB`;
+}
+var TINYASR_WORKER_SRC = `
+let MEM = null;
+let x = null;
+let M = 0;
+let S = 0;
+let activeSessionId = 0;
+const decoder = new TextDecoder();
+const encoder = new TextEncoder();
+function mem() { return new Uint8Array(MEM.buffer); }
+function str(p) {
+  if (!p) return "";
+  const m = mem();
+  let e = p;
+  while (m[e]) e++;
+  return decoder.decode(m.slice(p, e));
+}
+function put(bytes) {
+  const p = x.tinyasr_alloc(bytes.length);
+  mem().set(bytes, p);
+  return [p, bytes.length];
+}
+function cstr(s) { return put(encoder.encode(s + "\\0")); }
+function freePair(pair) { x.tinyasr_dealloc(pair[0], pair[1]); }
+function withPcm(a, fn) {
+  const p = x.tinyasr_alloc(a.length * 4);
+  new Float32Array(MEM.buffer, p, a.length).set(a);
+  try { return fn(p); } finally { x.tinyasr_dealloc(p, a.length * 4); }
+}
+function parseEvents(ptr) {
+  const raw = str(ptr);
+  if (!raw) return [];
+  try { return JSON.parse(raw); } catch { return []; }
+}
+function closeSession() {
+  if (S && x) {
+    try { x.tinyasr_session_free(S); } catch {}
+  }
+  S = 0;
+  activeSessionId = 0;
+}
+onmessage = async (ev) => {
+  const m = ev.data || {};
+  try {
+    if (m.type === "init") {
+      closeSession();
+      if (M && x) { try { x.tinyasr_free(M); } catch {} M = 0; }
+      const mod = new WebAssembly.Module(m.wasm);
+      x = new WebAssembly.Instance(mod, { env: { now: () => performance.now() / 1000 } }).exports;
+      MEM = x.memory;
+      const a = put(new Uint8Array(m.model));
+      const v = put(new Uint8Array(m.vad));
+      const err = x.tinyasr_alloc(512);
+      mem()[err] = 0;
+      const handle = x.tinyasr_load(a[0], a[1], v[0], v[1], err, 512);
+      freePair(a);
+      freePair(v);
+      const errMsg = str(err);
+      x.tinyasr_dealloc(err, 512);
+      if (!handle) throw new Error(errMsg || "tinyasr_load failed");
+      if (m.para) {
+        const pb = put(new Uint8Array(m.para));
+        const pe = x.tinyasr_alloc(512);
+        mem()[pe] = 0;
+        x.tinyasr_set_para(handle, pb[0], pb[1], pe, 512);
+        freePair(pb);
+        x.tinyasr_dealloc(pe, 512);
+      }
+      M = handle;
+      postMessage({ type: "ready" });
+    } else if (m.type === "start") {
+      closeSession();
+      if (!M || !x) throw new Error("TinyASR model not loaded");
+      const l = cstr(m.lang || "zh-Hans");
+      const err = x.tinyasr_alloc(512);
+      mem()[err] = 0;
+      const sess = x.tinyasr_session_new(M, l[0], x.tinyasr_clock(), m.beam ?? 0, m.lowCpu ?? 1, err, 512);
+      const errMsg = str(err);
+      freePair(l);
+      x.tinyasr_dealloc(err, 512);
+      if (!sess) throw new Error(errMsg || "tinyasr_session_new failed");
+      S = sess;
+      activeSessionId = m.sessionId || 0;
+      postMessage({ type: "started", sessionId: activeSessionId });
+    } else if (m.type === "audio") {
+      if (!S || m.sessionId !== activeSessionId) return;
+      const evs = parseEvents(withPcm(m.x, (p) => x.tinyasr_session_push(S, p, m.x.length)));
+      if (evs.length) postMessage({ type: "events", sessionId: activeSessionId, ev: evs });
+    } else if (m.type === "finish") {
+      const sid = m.sessionId || 0;
+      if (!S || sid !== activeSessionId) {
+        postMessage({ type: "finished", sessionId: sid, ev: [] });
+        return;
+      }
+      const evs = parseEvents(x.tinyasr_session_finish(S));
+      closeSession();
+      postMessage({ type: "finished", sessionId: sid, ev: evs });
+    } else if (m.type === "cancel") {
+      const sid = m.sessionId || 0;
+      if (!sid || sid === activeSessionId) closeSession();
+      postMessage({ type: "cancelled", sessionId: sid });
+    } else if (m.type === "dispose") {
+      closeSession();
+      if (M && x) { try { x.tinyasr_free(M); } catch {} M = 0; }
+      x = null;
+      MEM = null;
+    }
+  } catch (err) {
+    postMessage({ type: "error", sessionId: m.sessionId || activeSessionId || 0, message: String(err && err.message || err) });
+  }
+};
+`;
+var TINYASR_WORKLET_SRC = `
+class DsTinyAsrPcmProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.r = sampleRate / 16000;
+    this.t = 0;
+    this.p = 0;
+    this.q = 0;
+    this.o = [];
+  }
+  process(inputs) {
+    const c = inputs[0] && inputs[0][0];
+    if (!c || !c.length) return true;
+    const r = this.r, n = c.length;
+    if (Math.abs(r - 1) < 1e-4) {
+      for (let j = 0; j < n; j++) this.o.push(c[j]);
+    } else {
+      const x = new Float32Array(n);
+      for (let j = 0; j < n; j++) {
+        const a = j > 0 ? c[j - 1] : this.p;
+        const b = c[j];
+        const d = j + 1 < n ? c[j + 1] : c[j];
+        x[j] = r >= 2 ? (a + b + d) / 3 : b;
+      }
+      let t = this.t;
+      while (t < n - 1) {
+        const k = Math.floor(t), f = t - k, a = k < 0 ? this.q : x[k];
+        this.o.push(a + (x[k + 1] - a) * f);
+        t += r;
+      }
+      this.t = t - n;
+      this.p = c[n - 1];
+      this.q = x[n - 1];
+    }
+    if (this.o.length >= 640) {
+      const out = Float32Array.from(this.o);
+      this.o = [];
+      this.port.postMessage(out, [out.buffer]);
+    }
+    return true;
+  }
+}
+registerProcessor("ds-tinyasr-pcm", DsTinyAsrPcmProcessor);
+`;
+var TinyASRStore = class {
+  constructor(idb = null) {
+    this.idb = idb;
+  }
+  getFactory() {
+    if (this.idb) return this.idb;
+    if (typeof indexedDB !== "undefined") return indexedDB;
+    return null;
+  }
+  open() {
+    const factory = this.getFactory();
+    if (!factory) return Promise.reject(new Error("\u5F53\u524D\u73AF\u5883\u4E0D\u652F\u6301\u672C\u5730\u7F13\u5B58 (IndexedDB)"));
+    return new Promise((resolve, reject) => {
+      const req = factory.open(TINYASR_DB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(TINYASR_DB_STORE)) db.createObjectStore(TINYASR_DB_STORE, { keyPath: "key" });
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error || new Error("\u65E0\u6CD5\u6253\u5F00\u79BB\u7EBF\u6A21\u578B\u7F13\u5B58"));
+    });
+  }
+  async get(key) {
+    const db = await this.open();
+    try {
+      return await new Promise((resolve, reject) => {
+        const tx = db.transaction(TINYASR_DB_STORE, "readonly");
+        const req = tx.objectStore(TINYASR_DB_STORE).get(key);
+        req.onsuccess = () => resolve(req.result || null);
+        req.onerror = () => reject(req.error);
+      });
+    } finally {
+      db.close();
+    }
+  }
+  async put(record) {
+    const db = await this.open();
+    try {
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(TINYASR_DB_STORE, "readwrite");
+        tx.objectStore(TINYASR_DB_STORE).put(record);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    } finally {
+      db.close();
+    }
+  }
+  async clearAll() {
+    const db = await this.open();
+    try {
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(TINYASR_DB_STORE, "readwrite");
+        tx.objectStore(TINYASR_DB_STORE).clear();
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    } finally {
+      db.close();
+    }
+  }
+  async inspect() {
+    const required = ["wasm", ...TINYASR_MODEL_SPECS.map((s) => s.key)];
+    let totalBytes = 0;
+    let wasmName = "";
+    const missing = [];
+    try {
+      for (const key of required) {
+        const rec = await this.get(key);
+        const bytes = rec?.data?.byteLength || rec?.bytes || 0;
+        if (!rec || !rec.data || bytes < 10000) {
+          missing.push(key);
+        } else {
+          totalBytes += bytes;
+          if (key === "wasm") wasmName = rec.name || "tinyasr.wasm";
+        }
+      }
+    } catch {
+      return { ready: false, totalBytes: 0, wasmName: "", missing: required };
+    }
+    return { ready: missing.length === 0, totalBytes, wasmName, missing };
+  }
+  async loadAssets() {
+    const [wasm, model, vad, para] = await Promise.all([
+      this.get("wasm"),
+      this.get("zh.tzf"),
+      this.get("silero_vad.onnx"),
+      this.get("tinypar.tpar")
+    ]);
+    if (!wasm?.data || !model?.data || !vad?.data || !para?.data) {
+      throw new Error("\u79BB\u7EBF\u8BED\u97F3\u6A21\u578B\u5C1A\u672A\u4E0B\u8F7D\u6216\u4E0D\u5B8C\u6574");
+    }
+    return {
+      wasm: wasm.data.slice(0),
+      wasmName: wasm.name || "tinyasr.wasm",
+      model: model.data.slice(0),
+      vad: vad.data.slice(0),
+      para: para.data.slice(0)
+    };
+  }
+};
+var TinyASRManager = class {
+  constructor(deps = {}) {
+    __publicField(this, "store");
+    __publicField(this, "state", { status: "checking", totalBytes: 0, wasmName: "", progress: 0, stage: "", error: "", loaded: false });
+    __publicField(this, "listeners", /* @__PURE__ */ new Set());
+    __publicField(this, "worker", null);
+    __publicField(this, "workerReady", false);
+    __publicField(this, "workerLoading", null);
+    __publicField(this, "downloadPromise", null);
+    __publicField(this, "downloadAbort", null);
+    __publicField(this, "sessionSeq", 0);
+    __publicField(this, "activeSession", null);
+    __publicField(this, "deps", {});
+    this.deps = deps;
+    this.store = deps.store || new TinyASRStore(deps.indexedDB);
+  }
+  subscribe(fn) {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+  emitState(patch) {
+    this.state = { ...this.state, ...patch };
+    for (const fn of this.listeners) {
+      try { fn(this.state); } catch {}
+    }
+    return this.state;
+  }
+  async refreshState() {
+    if (this.state.status === "downloading") return this.state;
+    const info = await this.store.inspect();
+    return this.emitState({
+      status: info.ready ? "ready" : "not_downloaded",
+      totalBytes: info.totalBytes,
+      wasmName: info.wasmName,
+      progress: info.ready ? 1 : 0,
+      stage: "",
+      error: "",
+      loaded: this.workerReady
+    });
+  }
+  async fetchBufferWithMirrors(mirrors, filename, expectedBytes, onChunkProgress, signal) {
+    let lastErr = null;
+    const fetchFn = this.deps.fetch || (typeof fetch === "function" ? fetch.bind(globalThis) : null);
+    const reqUrlFn = this.deps.requestUrl || import_obsidian_asr?.requestUrl || null;
+    for (const base of mirrors) {
+      if (signal?.aborted) throw new DOMException("\u5DF2\u53D6\u6D88\u4E0B\u8F7D", "AbortError");
+      const url = base + filename;
+      if (fetchFn) {
+        try {
+          const res = await fetchFn(url, { signal });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          if (res.body && typeof res.body.getReader === "function") {
+            const total = Number(res.headers?.get?.("content-length")) || expectedBytes || 1;
+            const reader = res.body.getReader();
+            const chunks = [];
+            let got = 0;
+            onChunkProgress?.(0, total);
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (signal?.aborted) {
+                try { await reader.cancel(); } catch {}
+                throw new DOMException("\u5DF2\u53D6\u6D88\u4E0B\u8F7D", "AbortError");
+              }
+              chunks.push(value);
+              got += value.byteLength;
+              onChunkProgress?.(got, total);
+            }
+            const out = new Uint8Array(got);
+            let off = 0;
+            for (const c of chunks) {
+              out.set(c, off);
+              off += c.byteLength;
+            }
+            return out.buffer;
+          }
+          const buf = await res.arrayBuffer();
+          onChunkProgress?.(buf.byteLength, buf.byteLength || expectedBytes || 1);
+          return buf;
+        } catch (err) {
+          if (err?.name === "AbortError" || signal?.aborted) throw err;
+          lastErr = err;
+        }
+      }
+      if (reqUrlFn) {
+        try {
+          if (signal?.aborted) throw new DOMException("\u5DF2\u53D6\u6D88\u4E0B\u8F7D", "AbortError");
+          const res = await reqUrlFn({ url, method: "GET" });
+          if (signal?.aborted) throw new DOMException("\u5DF2\u53D6\u6D88\u4E0B\u8F7D", "AbortError");
+          if (res.status < 200 || res.status >= 300 || !res.arrayBuffer) throw new Error(`HTTP ${res.status}`);
+          onChunkProgress?.(res.arrayBuffer.byteLength, res.arrayBuffer.byteLength || expectedBytes || 1);
+          return res.arrayBuffer;
+        } catch (err) {
+          if (err?.name === "AbortError" || signal?.aborted) throw err;
+          lastErr = err;
+        }
+      }
+    }
+    throw lastErr || new Error(`\u4E0B\u8F7D ${filename} \u5931\u8D25`);
+  }
+  async downloadModels() {
+    if (this.downloadPromise) return this.downloadPromise;
+    const abort = new AbortController();
+    this.downloadAbort = abort;
+    const totalExpected = TINYASR_WASM_APPROX_BYTES + TINYASR_MODEL_SPECS.reduce((s, item) => s + item.approxBytes, 0);
+    let completed = 0;
+    const gunzipFn = this.deps.gunzip || gunzipArrayBuffer;
+    this.emitState({ status: "downloading", progress: 0, stage: "\u51C6\u5907\u4E0B\u8F7D\u79BB\u7EBF\u8BED\u97F3\u5F15\u64CE\u2026", error: "" });
+    this.downloadPromise = (async () => {
+      try {
+        let wasmBuf = null;
+        let wasmName = "tinyasr-relaxed.wasm";
+        this.emitState({ stage: "\u6B63\u5728\u4E0B\u8F7D\u8BED\u97F3\u5F15\u64CE (1/4)\u2026", progress: 0 });
+        try {
+          const relaxed = await this.fetchBufferWithMirrors(
+            TINYASR_WASM_MIRRORS,
+            "tinyasr-relaxed.wasm",
+            TINYASR_WASM_APPROX_BYTES,
+            (got) => this.emitState({ progress: Math.min(0.98, Math.min(got, TINYASR_WASM_APPROX_BYTES) / totalExpected) }),
+            abort.signal
+          );
+          if (typeof WebAssembly?.validate === "function" && WebAssembly.validate(relaxed)) {
+            wasmBuf = relaxed;
+          }
+        } catch (err) {
+          if (err?.name === "AbortError" || abort.signal.aborted) throw err;
+        }
+        if (!wasmBuf) {
+          wasmName = "tinyasr.wasm";
+          wasmBuf = await this.fetchBufferWithMirrors(
+            TINYASR_WASM_MIRRORS,
+            "tinyasr.wasm",
+            TINYASR_WASM_APPROX_BYTES,
+            (got) => this.emitState({ progress: Math.min(0.98, Math.min(got, TINYASR_WASM_APPROX_BYTES) / totalExpected) }),
+            abort.signal
+          );
+        }
+        await this.store.put({ key: "wasm", name: wasmName, data: wasmBuf, bytes: wasmBuf.byteLength, updatedAt: Date.now() });
+        completed += TINYASR_WASM_APPROX_BYTES;
+        for (let i = 0; i < TINYASR_MODEL_SPECS.length; i++) {
+          const spec = TINYASR_MODEL_SPECS[i];
+          const stepNum = i + 2;
+          const prefix = `\u6B63\u5728\u4E0B\u8F7D${spec.label} (${stepNum}/4)\u2026`;
+          const baseBytes = completed;
+          this.emitState({ stage: prefix, progress: Math.min(0.98, baseBytes / totalExpected) });
+          const rawBuf = await this.fetchBufferWithMirrors(
+            TINYASR_MODEL_MIRRORS,
+            spec.remote,
+            spec.approxBytes,
+            (got, total) => {
+              const clamped = Math.min(spec.approxBytes, got);
+              const mbText = `${formatBytesMB(got)} / ${formatBytesMB(total || spec.approxBytes)}`;
+              this.emitState({
+                stage: `${prefix} ${mbText}`,
+                progress: Math.min(0.98, (baseBytes + clamped) / totalExpected)
+              });
+            },
+            abort.signal
+          );
+          if (abort.signal.aborted) throw new DOMException("\u5DF2\u53D6\u6D88\u4E0B\u8F7D", "AbortError");
+          this.emitState({ stage: `\u6B63\u5728\u89E3\u538B${spec.label}\u2026`, progress: Math.min(0.99, (baseBytes + spec.approxBytes) / totalExpected) });
+          const unpacked = await gunzipFn(rawBuf);
+          await this.store.put({ key: spec.key, name: spec.key, data: unpacked, bytes: unpacked.byteLength, updatedAt: Date.now() });
+          completed += spec.approxBytes;
+        }
+        this.unloadEngine();
+        const info = await this.store.inspect();
+        if (!info.ready) throw new Error("\u6A21\u578B\u6821\u9A8C\u672A\u901A\u8FC7\uFF0C\u8BF7\u91CD\u8BD5");
+        return this.emitState({
+          status: "ready",
+          totalBytes: info.totalBytes,
+          wasmName: info.wasmName,
+          progress: 1,
+          stage: "",
+          error: "",
+          loaded: false
+        });
+      } catch (err) {
+        if (err?.name === "AbortError" || abort.signal.aborted) {
+          const info = await this.store.inspect();
+          return this.emitState({
+            status: info.ready ? "ready" : "not_downloaded",
+            totalBytes: info.totalBytes,
+            wasmName: info.wasmName,
+            progress: info.ready ? 1 : 0,
+            stage: "",
+            error: ""
+          });
+        }
+        return this.emitState({
+          status: "error",
+          stage: "",
+          error: err?.message || String(err)
+        });
+      } finally {
+        this.downloadAbort = null;
+        this.downloadPromise = null;
+      }
+    })();
+    return this.downloadPromise;
+  }
+  cancelDownload() {
+    this.downloadAbort?.abort();
+  }
+  async deleteModels() {
+    this.cancelDownload();
+    this.unloadEngine();
+    await this.store.clearAll();
+    return this.emitState({ status: "not_downloaded", totalBytes: 0, wasmName: "", progress: 0, stage: "", error: "", loaded: false });
+  }
+  unloadEngine() {
+    if (this.activeSession) {
+      try { this.activeSession.rejectFinish?.(new Error("\u8BED\u97F3\u5F15\u64CE\u5DF2\u5378\u8F7D")); } catch {}
+      this.activeSession = null;
+    }
+    this.workerLoading = null;
+    this.workerReady = false;
+    if (this.worker) {
+      try { this.worker.postMessage({ type: "dispose" }); } catch {}
+      try { this.worker.terminate(); } catch {}
+      this.worker = null;
+    }
+    this.emitState({ loaded: false });
+  }
+  dispose() {
+    this.cancelDownload();
+    this.unloadEngine();
+    this.listeners.clear();
+  }
+  async ensureWorkerLoaded() {
+    if (this.worker && this.workerReady) return this.worker;
+    if (this.workerLoading) return this.workerLoading;
+    this.workerLoading = (async () => {
+      const assets = await this.store.loadAssets();
+      if (typeof Worker !== "function") {
+        throw new Error("\u5F53\u524D\u73AF\u5883\u4E0D\u652F\u6301 Web Worker\uFF0C\u65E0\u6CD5\u8FD0\u884C TinyASR");
+      }
+      const blobUrl = URL.createObjectURL(new Blob([TINYASR_WORKER_SRC], { type: "text/javascript" }));
+      const worker = new Worker(blobUrl);
+      const releaseUrl = () => { try { URL.revokeObjectURL(blobUrl); } catch {} };
+      return await new Promise((resolve, reject) => {
+        const timeout = setTimeout(() => {
+          releaseUrl();
+          try { worker.terminate(); } catch {}
+          reject(new Error("\u79BB\u7EBF\u8BED\u97F3\u6A21\u578B\u52A0\u8F7D\u8D85\u65F6"));
+        }, 30000);
+        worker.onmessage = (ev) => {
+          const msg = ev.data || {};
+          if (!this.workerReady) {
+            if (msg.type === "ready") {
+              clearTimeout(timeout);
+              releaseUrl();
+              this.worker = worker;
+              this.workerReady = true;
+              this.emitState({ loaded: true });
+              resolve(worker);
+              return;
+            }
+            if (msg.type === "error") {
+              clearTimeout(timeout);
+              releaseUrl();
+              try { worker.terminate(); } catch {}
+              reject(new Error(msg.message || "\u6A21\u578B\u52A0\u8F7D\u5931\u8D25"));
+              return;
+            }
+          }
+          this.handleWorkerMessage(msg);
+        };
+        worker.onerror = (err) => {
+          clearTimeout(timeout);
+          releaseUrl();
+          if (!this.workerReady) {
+            try { worker.terminate(); } catch {}
+            reject(new Error(err?.message || "\u79BB\u7EBF\u8BED\u97F3\u5F15\u64CE\u542F\u52A8\u5931\u8D25"));
+          } else {
+            this.activeSession?.onError?.(err?.message || "\u79BB\u7EBF\u8BED\u97F3\u5F15\u64CE\u5F02\u5E38");
+            this.unloadEngine();
+          }
+        };
+        worker.postMessage(
+          { type: "init", wasm: assets.wasm, model: assets.model, vad: assets.vad, para: assets.para },
+          [assets.wasm, assets.model, assets.vad, assets.para]
+        );
+      });
+    })();
+    try {
+      return await this.workerLoading;
+    } finally {
+      this.workerLoading = null;
+    }
+  }
+  handleWorkerMessage(msg) {
+    const sess = this.activeSession;
+    if (!sess) return;
+    if (msg.sessionId && msg.sessionId !== sess.id) return;
+    if (msg.type === "started") {
+      sess.resolveStart?.();
+    } else if (msg.type === "events") {
+      sess.assembler.apply(msg.ev);
+      sess.onSnapshot?.(sess.assembler.snapshot(), false);
+    } else if (msg.type === "finished") {
+      sess.assembler.apply(msg.ev);
+      const snap = sess.assembler.snapshot();
+      const resolveFinish = sess.resolveFinish;
+      this.activeSession = null;
+      sess.onSnapshot?.(snap, true);
+      resolveFinish?.(snap);
+    } else if (msg.type === "error") {
+      const err = new Error(msg.message || "\u8BED\u97F3\u8BC6\u522B\u5931\u8D25");
+      if (sess.rejectStart) sess.rejectStart(err);
+      else if (sess.rejectFinish) sess.rejectFinish(err);
+      else sess.onError?.(err.message);
+    }
+  }
+  async startSession({ lang = "zh", onSnapshot, onError } = {}) {
+    if (this.activeSession) this.cancelSession();
+    const worker = await this.ensureWorkerLoaded();
+    const id = ++this.sessionSeq;
+    const assembler = new TinyASRTranscriptAssembler();
+    return await new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        if (this.activeSession?.id === id) this.activeSession = null;
+        reject(new Error("\u542F\u52A8\u8BED\u97F3\u8BC6\u522B\u4F1A\u8BDD\u8D85\u65F6"));
+      }, 10000);
+      const sess = {
+        id,
+        assembler,
+        onSnapshot,
+        onError,
+        resolveStart: () => {
+          clearTimeout(timeout);
+          sess.resolveStart = null;
+          sess.rejectStart = null;
+          resolve(id);
+        },
+        rejectStart: (err) => {
+          clearTimeout(timeout);
+          if (this.activeSession?.id === id) this.activeSession = null;
+          reject(err);
+        },
+        resolveFinish: null,
+        rejectFinish: null
+      };
+      this.activeSession = sess;
+      worker.postMessage({ type: "start", sessionId: id, lang: normalizeTinyAsrLang(lang), beam: 0, lowCpu: 1 });
+    });
+  }
+  pushAudio(sessionId, pcm16k) {
+    if (!this.worker || !this.activeSession || this.activeSession.id !== sessionId || !pcm16k?.length) return;
+    const copy = pcm16k instanceof Float32Array ? pcm16k : Float32Array.from(pcm16k);
+    this.worker.postMessage({ type: "audio", sessionId, x: copy }, [copy.buffer]);
+  }
+  async finishSession(sessionId) {
+    const sess = this.activeSession;
+    if (!this.worker || !sess || sess.id !== sessionId) return null;
+    return await new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        if (this.activeSession?.id === sessionId) this.activeSession = null;
+        resolve(sess.assembler.snapshot());
+      }, 15000);
+      sess.resolveFinish = (snap) => {
+        clearTimeout(timeout);
+        resolve(snap);
+      };
+      sess.rejectFinish = (err) => {
+        clearTimeout(timeout);
+        reject(err);
+      };
+      this.worker.postMessage({ type: "finish", sessionId });
+    });
+  }
+  cancelSession(sessionId = null) {
+    const sess = this.activeSession;
+    if (!sess) return;
+    if (sessionId && sess.id !== sessionId) return;
+    const sid = sess.id;
+    this.activeSession = null;
+    try { sess.rejectStart?.(new Error("\u5DF2\u53D6\u6D88\u542C\u5199")); } catch {}
+    try { sess.resolveFinish?.(sess.assembler.snapshot()); } catch {}
+    if (this.worker) {
+      try { this.worker.postMessage({ type: "cancel", sessionId: sid }); } catch {}
+    }
+  }
+};
+var TinyASRMicCapture = class {
+  constructor() {
+    __publicField(this, "stream", null);
+    __publicField(this, "ctx", null);
+    __publicField(this, "source", null);
+    __publicField(this, "node", null);
+    __publicField(this, "workletUrl", null);
+    __publicField(this, "paused", false);
+    __publicField(this, "rawMode", true);
+    __publicField(this, "heardSamples", 0);
+    __publicField(this, "peak", 0);
+    __publicField(this, "switchedToProcessed", false);
+    __publicField(this, "closed", false);
+    __publicField(this, "onChunk", null);
+    __publicField(this, "onLevel", null);
+    __publicField(this, "onWarn", null);
+  }
+  async start({ onChunk, onLevel, onWarn }) {
+    if (!navigator.mediaDevices?.getUserMedia) {
+      throw new Error("\u8FD9\u53F0\u8BBE\u5907\u4E0D\u652F\u6301\u9EA6\u514B\u98CE\u91C7\u96C6");
+    }
+    this.closed = false;
+    this.paused = false;
+    this.onChunk = onChunk;
+    this.onLevel = onLevel;
+    this.onWarn = onWarn;
+    this.heardSamples = 0;
+    this.peak = 0;
+    this.switchedToProcessed = false;
+    await this.openStream(true);
+  }
+  async openStream(raw) {
+    this.rawMode = raw;
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: raw ? { echoCancellation: false, noiseSuppression: false, autoGainControl: false } : true
+      });
+    } catch {
+      if (raw) {
+        this.rawMode = false;
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      } else {
+        throw new Error("\u65E0\u6CD5\u4F7F\u7528\u9EA6\u514B\u98CE\uFF1A\u8BF7\u5728\u7CFB\u7EDF\u8BBE\u7F6E\u91CC\u5141\u8BB8 Obsidian \u4F7F\u7528\u9EA6\u514B\u98CE");
+      }
+    }
+    if (this.closed) {
+      stream.getTracks().forEach((t) => t.stop());
+      return;
+    }
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) {
+      stream.getTracks().forEach((t) => t.stop());
+      throw new Error("\u5F53\u524D\u73AF\u5883\u4E0D\u652F\u6301 Web Audio");
+    }
+    const ctx = new AudioCtx();
+    const source = ctx.createMediaStreamSource(stream);
+    const emitPcm = (pcm) => {
+      if (this.closed || this.paused || !pcm.length) return;
+      let chunkPeak = 0;
+      for (let i = 0; i < pcm.length; i++) {
+        const v = Math.abs(pcm[i]);
+        if (v > chunkPeak) chunkPeak = v;
+      }
+      if (chunkPeak > this.peak) this.peak = chunkPeak;
+      this.heardSamples += pcm.length;
+      const db = computePcmRmsDb(pcm);
+      const level = Math.max(0.08, Math.min(1, (db + 52) / 52));
+      this.onLevel?.(level);
+      if (this.heardSamples >= 32000 && this.peak < 1e-3 && !this.switchedToProcessed) {
+        if (this.rawMode) {
+          this.switchedToProcessed = true;
+          this.heardSamples = 0;
+          this.peak = 0;
+          void this.reopenProcessed();
+          return;
+        }
+        this.switchedToProcessed = true;
+        this.onWarn?.("\u672A\u68C0\u6D4B\u5230\u9EA6\u514B\u98CE\u58F0\u97F3\uFF0C\u8BF7\u68C0\u67E5\u8F93\u5165\u8BBE\u5907\u6216\u6743\u9650");
+      }
+      this.onChunk?.(pcm);
+    };
+    let node = null;
+    let workletUrl = null;
+    if (ctx.audioWorklet && typeof AudioWorkletNode === "function") {
+      try {
+        workletUrl = URL.createObjectURL(new Blob([TINYASR_WORKLET_SRC], { type: "text/javascript" }));
+        await ctx.audioWorklet.addModule(workletUrl);
+        node = new AudioWorkletNode(ctx, "ds-tinyasr-pcm");
+        node.port.onmessage = (ev) => emitPcm(ev.data);
+        source.connect(node);
+      } catch {
+        if (workletUrl) { try { URL.revokeObjectURL(workletUrl); } catch {} workletUrl = null; }
+        node = null;
+      }
+    }
+    if (!node) {
+      const sp = ctx.createScriptProcessor(4096, 1, 1);
+      const rState = { t: 0, p: 0, q: 0 };
+      let buf = [];
+      sp.onaudioprocess = (ev) => {
+        if (this.closed || this.paused) return;
+        const ch = ev.inputBuffer.getChannelData(0);
+        const resampled = resampleTo16kChunk(ch, rState, ctx.sampleRate);
+        for (let i = 0; i < resampled.length; i++) buf.push(resampled[i]);
+        while (buf.length >= 640) {
+          emitPcm(Float32Array.from(buf.slice(0, 640)));
+          buf = buf.slice(640);
+        }
+      };
+      source.connect(sp);
+      sp.connect(ctx.destination);
+      node = sp;
+    }
+    if (ctx.state === "suspended") {
+      try { await ctx.resume(); } catch {}
+    }
+    this.stream = stream;
+    this.ctx = ctx;
+    this.source = source;
+    this.node = node;
+    this.workletUrl = workletUrl;
+  }
+  async reopenProcessed() {
+    this.releaseHardware();
+    if (this.closed) return;
+    try {
+      await this.openStream(false);
+    } catch (err) {
+      this.onWarn?.(err?.message || "\u9EA6\u514B\u98CE\u91CD\u8FDE\u5931\u8D25");
+    }
+  }
+  setPaused(flag) {
+    this.paused = !!flag;
+    if (this.paused) this.onLevel?.(0.08);
+  }
+  releaseHardware() {
+    try { this.source?.disconnect(); } catch {}
+    try { this.node?.disconnect(); } catch {}
+    if (this.node?.port) this.node.port.onmessage = null;
+    if (this.node) this.node.onaudioprocess = null;
+    this.stream?.getTracks().forEach((t) => t.stop());
+    try { void this.ctx?.close(); } catch {}
+    if (this.workletUrl) { try { URL.revokeObjectURL(this.workletUrl); } catch {} }
+    this.stream = null;
+    this.ctx = null;
+    this.source = null;
+    this.node = null;
+    this.workletUrl = null;
+  }
+  stop() {
+    this.closed = true;
+    this.paused = false;
+    this.releaseHardware();
+  }
+};
+
+// src/weather.ts
+var WEATHER_LABELS = {
+  0: "\u6674", 1: "\u6674\u95F4\u591A\u4E91", 2: "\u591A\u4E91", 3: "\u9634", 45: "\u96FE", 48: "\u96FE\u51C7",
+  51: "\u6BDB\u6BDB\u96E8", 53: "\u6BDB\u6BDB\u96E8", 55: "\u6BDB\u6BDB\u96E8", 56: "\u51BB\u96E8", 57: "\u51BB\u96E8",
+  61: "\u5C0F\u96E8", 63: "\u4E2D\u96E8", 65: "\u5927\u96E8", 66: "\u51BB\u96E8", 67: "\u51BB\u96E8",
+  71: "\u5C0F\u96EA", 73: "\u4E2D\u96EA", 75: "\u5927\u96EA", 77: "\u96EA\u7C92", 80: "\u9635\u96E8", 81: "\u9635\u96E8",
+  82: "\u5F3A\u9635\u96E8", 85: "\u9635\u96EA", 86: "\u5F3A\u9635\u96EA", 95: "\u96F7\u96E8", 96: "\u96F7\u96E8\u51B0\u96F9", 99: "\u96F7\u96E8\u51B0\u96F9"
+};
+var WEATHER_CONDITIONS = [...new Set(Object.values(WEATHER_LABELS))];
+var WEATHER_LOCATION_MODES = [
+  ["city", "\u4EC5\u57CE\u5E02"],
+  ["district", "\u4EC5\u533A\u57DF"],
+  ["city_district", "\u57CE\u5E02 + \u533A\u57DF"]
+];
+function normalizeLocationMode(mode) {
+  return mode === "district" || mode === "city_district" ? mode : "city";
+}
+function coarsePosition(lat, lon) {
+  const la = Number(lat), lo = Number(lon);
+  if (!Number.isFinite(la) || !Number.isFinite(lo) || Math.abs(la) > 90 || Math.abs(lo) > 180) return null;
+  return { latitude: la.toFixed(2), longitude: lo.toFixed(2) };
+}
+var CN_CITY_RE = /(?:\u5E02|\u81EA\u6CBB\u5DDE|\u5730\u533A|\u76DF|\u7279\u522B\u884C\u653F\u533A)$/;
+var CN_DISTRICT_RE = /(?:\u533A|\u53BF|\u65D7)$/;
+var CN_NON_DISTRICT_RE = /(?:\u81EA\u6CBB\u533A|\u7279\u522B\u884C\u653F\u533A|\u5730\u533A)$/;
+function extractPlaceParts(address, displayName = "") {
+  const a = address || {};
+  const tokens = String(displayName || "").split(",").map((t) => t.trim()).filter(Boolean);
+  const isCity = (s) => CN_CITY_RE.test(s);
+  const isDist = (s) => CN_DISTRICT_RE.test(s) && !CN_NON_DISTRICT_RE.test(s);
+  const cityCands = [], distCands = [];
+  for (const t of tokens) {
+    if (isDist(t)) distCands.push(t);
+    else if (isCity(t)) cityCands.push(t);
+  }
+  for (const raw of [a.city_district, a.district, a.borough, a.suburb, a.county, a.town, a.city, a.municipality, a.region, a.state_district, a.state]) {
+    const val = String(raw || "").trim();
+    if (!val) continue;
+    if (isDist(val) && !distCands.includes(val)) distCands.push(val);
+    else if (isCity(val) && !cityCands.includes(val)) cityCands.push(val);
+  }
+  let city = "", district = "";
+  if (cityCands.length || distCands.length) {
+    if (a.state && isCity(String(a.state).trim())) city = String(a.state).trim();
+    else if (cityCands.length) city = cityCands[cityCands.length - 1];
+    if (distCands.length) district = distCands.find((d) => d !== city) || "";
+    if (!district && cityCands.length > 1) district = cityCands.find((c) => c !== city) || "";
+  } else {
+    city = String(a.city || a.municipality || a.town || a.county || a.state || "").trim();
+    const rawDist = String(a.city_district || a.district || a.borough || a.suburb || a.county || "").trim();
+    district = rawDist && rawDist !== city ? rawDist : "";
+  }
+  if (district === city) district = "";
+  return { city: city.slice(0, 40), district: district.slice(0, 40) };
+}
+function formatPlaceName(parts, mode = "city") {
+  const m = normalizeLocationMode(mode);
+  const city = String(parts?.city || "").trim();
+  const district = String(parts?.district || "").trim();
+  if (m === "district") return (district || city).slice(0, 60);
+  if (m === "city_district") return city && district && city !== district ? `${city} ${district}`.slice(0, 60) : (city || district).slice(0, 60);
+  return (city || district).slice(0, 60);
+}
+function parseHourlyWeatherMatch(hourly, targetMs) {
+  const times = hourly?.time, temps = hourly?.temperature_2m, codes = hourly?.weather_code;
+  if (!Array.isArray(times) || !Array.isArray(temps) || !Array.isArray(codes) || !times.length) return null;
+  let bestIdx = -1, bestDiff = Infinity;
+  for (let i = 0; i < times.length; i++) {
+    const t = times[i], temp = temps[i], code = codes[i];
+    if (typeof t !== "number" || typeof temp !== "number" || !Number.isFinite(temp) || typeof code !== "number" || !(code in WEATHER_LABELS)) continue;
+    const diff = Math.abs(t * 1000 - targetMs);
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      bestIdx = i;
+    }
+  }
+  if (bestIdx < 0) return null;
+  return {
+    temperature: Math.round(temps[bestIdx]),
+    condition: WEATHER_LABELS[codes[bestIdx]],
+    observedAt: new Date(times[bestIdx] * 1000).toISOString()
+  };
+}
+var WeatherService = class {
+  constructor(deps = {}) {
+    __publicField(this, "deps", {});
+    __publicField(this, "placeCache", /* @__PURE__ */ new Map());
+    __publicField(this, "weatherCache", /* @__PURE__ */ new Map());
+    __publicField(this, "searchCache", /* @__PURE__ */ new Map());
+    __publicField(this, "nextNominatim", 0);
+    this.deps = deps;
+  }
+  async fetchJson(url, headers = {}) {
+    const customFetch = this.deps.fetch;
+    const reqUrlFn = this.deps.requestUrl || import_obsidian_asr?.requestUrl || null;
+    if (customFetch) {
+      const res = await customFetch(url, { headers });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return await res.json();
+    }
+    if (reqUrlFn) {
+      try {
+        const res = await reqUrlFn({ url, method: "GET", headers });
+        if (res.status >= 200 && res.status < 300) {
+          return res.json !== void 0 ? res.json : JSON.parse(res.text || "{}");
+        }
+      } catch {}
+    }
+    if (typeof fetch === "function") {
+      const res = await fetch(url, { headers });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return await res.json();
+    }
+    throw new Error("\u7F51\u7EDC\u8BF7\u6C42\u4E0D\u53EF\u7528");
+  }
+  async reversePlace(pos) {
+    const key = `${pos.latitude},${pos.longitude}`;
+    const cached = this.placeCache.get(key);
+    if (cached && cached.expires > Date.now()) return cached.parts;
+    if (Date.now() < this.nextNominatim) return { city: "", district: "" };
+    this.nextNominatim = Date.now() + 1100;
+    try {
+      const q = new URLSearchParams({
+        lat: pos.latitude,
+        lon: pos.longitude,
+        format: "jsonv2",
+        zoom: "12",
+        addressdetails: "1",
+        "accept-language": "zh-CN"
+      });
+      const body = await this.fetchJson(`https://nominatim.openstreetmap.org/reverse?${q}`, { "User-Agent": "ObsidianDiaryStream/0.3" });
+      const parts = extractPlaceParts(body?.address, body?.display_name);
+      if (this.placeCache.size >= 128) this.placeCache.delete(this.placeCache.keys().next().value);
+      this.placeCache.set(key, { parts, expires: Date.now() + 864e5 });
+      return parts;
+    } catch {
+      return { city: "", district: "" };
+    }
+  }
+  async fetchCurrentWeather(pos) {
+    const q = new URLSearchParams({
+      latitude: pos.latitude,
+      longitude: pos.longitude,
+      current: "temperature_2m,weather_code",
+      timeformat: "unixtime"
+    });
+    const json = await this.fetchJson(`https://api.open-meteo.com/v1/forecast?${q}`);
+    const cur = json?.current;
+    if (!cur || !(cur.weather_code in WEATHER_LABELS) || !Number.isFinite(cur.temperature_2m)) {
+      throw new Error("\u65E0\u6CD5\u83B7\u53D6\u5B9E\u65F6\u5929\u6C14");
+    }
+    return {
+      temperature: Math.round(cur.temperature_2m),
+      condition: WEATHER_LABELS[cur.weather_code],
+      observedAt: new Date(cur.time * 1000).toISOString()
+    };
+  }
+  async fetchHourlyWeather(pos, targetMs) {
+    const nowMs = Date.now();
+    const ageDays = (nowMs - targetMs) / 864e5;
+    const startDate = new Date(targetMs - 12 * 36e5).toISOString().slice(0, 10);
+    const rawEnd = new Date(targetMs + 12 * 36e5).toISOString().slice(0, 10);
+    const todayUtc = new Date(nowMs).toISOString().slice(0, 10);
+    const queryBase = async (base, endDate) => {
+      const q = new URLSearchParams({
+        latitude: pos.latitude,
+        longitude: pos.longitude,
+        hourly: "temperature_2m,weather_code",
+        start_date: startDate,
+        end_date: endDate < startDate ? startDate : endDate,
+        timeformat: "unixtime"
+      });
+      try {
+        const json = await this.fetchJson(`${base}?${q}`);
+        return parseHourlyWeatherMatch(json?.hourly, targetMs);
+      } catch {
+        return null;
+      }
+    };
+    if (ageDays <= 60) {
+      const fromFc = await queryBase("https://api.open-meteo.com/v1/forecast", rawEnd);
+      if (fromFc) return fromFc;
+      if (ageDays >= 2) {
+        const fromArc = await queryBase("https://archive-api.open-meteo.com/v1/archive", rawEnd > todayUtc ? todayUtc : rawEnd);
+        if (fromArc) return fromArc;
+      }
+    } else {
+      const fromArc = await queryBase("https://archive-api.open-meteo.com/v1/archive", rawEnd > todayUtc ? todayUtc : rawEnd);
+      if (fromArc) return fromArc;
+    }
+    throw new Error("\u65E0\u6CD5\u83B7\u53D6\u5386\u53F2\u5929\u6C14");
+  }
+  async lookup(rawCoords, options = {}) {
+    const pos = coarsePosition(rawCoords?.latitude, rawCoords?.longitude);
+    if (!pos) throw new Error("\u65E0\u6548\u7684\u5750\u6807");
+    const mode = normalizeLocationMode(options.locationMode);
+    const parsedAt = options.at ? Date.parse(options.at) : NaN;
+    const atMs = Number.isFinite(parsedAt) ? parsedAt : null;
+    const isRealtime = atMs === null || Math.abs(Date.now() - atMs) <= 30 * 6e4;
+    const bucket = isRealtime ? "now" : String(Math.round(atMs / 36e5));
+    const override = cleanMetaText(options.cityOverride || "", 60);
+    const cacheKey = `${pos.latitude},${pos.longitude}|${override || mode}|${bucket}`;
+    const cached = this.weatherCache.get(cacheKey);
+    if (cached && cached.expires > Date.now()) return cached.value;
+    const [city, obs] = await Promise.all([
+      override ? Promise.resolve(override) : this.reversePlace(pos).then((p) => formatPlaceName(p, mode)),
+      isRealtime ? this.fetchCurrentWeather(pos) : this.fetchHourlyWeather(pos, atMs)
+    ]);
+    const snap = normalizeWeather({ city, condition: obs.condition, temperature: obs.temperature, observedAt: obs.observedAt });
+    if (!snap) throw new Error("\u5929\u6C14\u6570\u636E\u65E0\u6548");
+    if (this.weatherCache.size >= 128) this.weatherCache.delete(this.weatherCache.keys().next().value);
+    this.weatherCache.set(cacheKey, { value: snap, expires: Date.now() + (isRealtime ? 3e5 : 36e5) });
+    return snap;
+  }
+  async searchPlaces(rawQuery, rawMode = "city") {
+    const q = String(rawQuery || "").trim().slice(0, 60);
+    if (!q) return [];
+    const mode = normalizeLocationMode(rawMode);
+    const key = `${mode}|${q.toLowerCase()}`;
+    const cached = this.searchCache.get(key);
+    if (cached && cached.expires > Date.now()) return cached.places;
+    let places = [];
+    if (Date.now() >= this.nextNominatim) {
+      this.nextNominatim = Date.now() + 1100;
+      try {
+        const params = new URLSearchParams({ q, format: "jsonv2", addressdetails: "1", limit: "6", "accept-language": "zh-CN" });
+        const items = await this.fetchJson(`https://nominatim.openstreetmap.org/search?${params}`, { "User-Agent": "ObsidianDiaryStream/0.3" });
+        const seen = /* @__PURE__ */ new Set();
+        for (const item of Array.isArray(items) ? items : []) {
+          const lat = Number(item.lat), lon = Number(item.lon);
+          if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+          const parts = extractPlaceParts(item.address, item.display_name);
+          const primary = String(item.name || "").trim();
+          const label = formatPlaceName(parts, mode) || primary;
+          if (!label) continue;
+          const dk = `${label}|${lat.toFixed(1)},${lon.toFixed(1)}`;
+          if (seen.has(dk)) continue;
+          seen.add(dk);
+          const detail = String(item.display_name || "").split(",").map((s) => s.trim()).filter(Boolean).slice(0, 4).join(" \xB7 ");
+          places.push({ label, city: parts.city || primary, district: parts.district, detail, latitude: Number(lat.toFixed(2)), longitude: Number(lon.toFixed(2)) });
+        }
+      } catch {}
+    }
+    if (!places.length) {
+      try {
+        const params = new URLSearchParams({ name: q, count: "6", language: "zh", format: "json" });
+        const data = await this.fetchJson(`https://geocoding-api.open-meteo.com/v1/search?${params}`);
+        for (const item of data?.results || []) {
+          const name = String(item.name || "").trim();
+          if (!name || typeof item.latitude !== "number" || typeof item.longitude !== "number") continue;
+          const parts = extractPlaceParts({ state: item.admin1, city: item.admin2 || name, district: item.admin3 }, [name, item.admin3, item.admin2, item.admin1].filter(Boolean).join(", "));
+          const label = formatPlaceName(parts, mode) || name;
+          const detail = [item.country, item.admin1, item.admin2].filter(Boolean).join(" \xB7 ");
+          places.push({ label, city: parts.city || name, district: parts.district, detail, latitude: Number(item.latitude.toFixed(2)), longitude: Number(item.longitude.toFixed(2)) });
+        }
+      } catch {}
+    }
+    if (this.searchCache.size >= 64) this.searchCache.delete(this.searchCache.keys().next().value);
+    this.searchCache.set(key, { places, expires: Date.now() + 6e5 });
+    return places;
+  }
+  getCurrentCoarsePosition() {
+    if (this.deps.getPosition) return this.deps.getPosition();
+    if (typeof navigator === "undefined" || !navigator.geolocation) {
+      return Promise.reject(new Error("\u5F53\u524D\u8BBE\u5907\u4E0D\u652F\u6301\u5B9A\u4F4D\uFF0C\u8BF7\u624B\u52A8\u641C\u7D22\u5730\u70B9"));
+    }
+    return new Promise((resolve, reject) => {
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          const c = coarsePosition(pos.coords.latitude, pos.coords.longitude);
+          if (c) resolve(c);
+          else reject(new Error("\u65E0\u6CD5\u8BFB\u53D6\u6709\u6548\u5B9A\u4F4D"));
+        },
+        (err) => {
+          reject(new Error(err?.code === 1 ? "\u5B9A\u4F4D\u6743\u9650\u672A\u6388\u6743\uFF0C\u53EF\u624B\u52A8\u641C\u7D22\u5730\u70B9" : "\u5B9A\u4F4D\u8D85\u65F6\u6216\u5931\u8D25\uFF0C\u53EF\u624B\u52A8\u641C\u7D22\u5730\u70B9"));
+        },
+        { enableHighAccuracy: false, timeout: 8000, maximumAge: 3e5 }
+      );
+    });
+  }
+};
+
 // src/composer.ts
 var import_obsidian = require("obsidian");
 var VOICE_TYPES = [["audio/mp4", "m4a"], ["audio/webm;codecs=opus", "webm"], ["audio/webm", "webm"], ["audio/ogg;codecs=opus", "ogg"]];
@@ -601,12 +1996,24 @@ var Composer = class {
     __publicField(this, "activeCaret", 0);
     __publicField(this, "nextBlockUid", 1);
     __publicField(this, "sub", "");
+    __publicField(this, "mood", "");
+    __publicField(this, "weather", null);
+    __publicField(this, "weatherAuto", false);
+    __publicField(this, "weatherBusy", false);
+    __publicField(this, "weatherQuery", "");
+    __publicField(this, "weatherResults", []);
+    __publicField(this, "moodOpen", false);
+    __publicField(this, "weatherOpen", false);
     __publicField(this, "when", null);
     __publicField(this, "buji", false);
     __publicField(this, "subOpen", false);
     __publicField(this, "tagsOpen", false);
     __publicField(this, "busy", false);
     __publicField(this, "rec", null);
+    __publicField(this, "dictation", null);
+    __publicField(this, "asrSetupOpen", false);
+    __publicField(this, "asrAutoStart", false);
+    __publicField(this, "asrUnsub", null);
     __publicField(this, "inline", !!init?.inline);
     __publicField(this, "sheet", !!init?.sheet);
     __publicField(this, "initialEditState", null);
@@ -616,12 +2023,17 @@ var Composer = class {
       const keep = target?.closest('.ds-fld-sub,[data-a="sub"]') ? "sub"
         : target?.closest('.ds-fld-tags,.ds-tagpop,.ds-qtags,[data-a="tags"]') ? "tags"
         : target?.closest('.ds-timepop,[data-a="time"]') ? "time"
+        : target?.closest('.ds-moodpop,[data-a="mood"]') ? "mood"
+        : target?.closest('.ds-weatherpop,[data-a="weather"]') ? "weather"
+        : target?.closest('.ds-asr-slot,[data-a="rec"]') ? "asr"
         : target?.closest('.ds-preview,[data-a="pv"]') ? "pv" : null;
       this.dismissTools(keep);
     });
     this.el = parent;
     if (init) {
       this.sub = init.sub;
+      this.mood = normalizeMood(init.mood || "");
+      this.weather = normalizeWeather(init.weather || null);
       this.tags = [...init.tags];
       this.subOpen = !!init.sub && !this.inline;
       this.blocks = [{ id: "b0", type: "text", text: init.body || "" }];
@@ -633,7 +2045,10 @@ var Composer = class {
   destroy() {
     this.revealAnimation?.cancel();
     this.el.ownerDocument.removeEventListener("click", this.onDocClick, true);
-    this.stopRec(true);
+    this.asrUnsub?.();
+    this.asrUnsub = null;
+    this.asrAutoStart = false;
+    void this.stopRec(true);
     this.atts.forEach((a) => URL.revokeObjectURL(a.url));
     this.el.empty?.();
     this.el.innerHTML = "";
@@ -652,8 +2067,12 @@ var Composer = class {
       <div class="ds-att"></div>
       <div class="ds-fields"></div>
       ${isSheet ? '<div class="ds-qtags"></div>' : ""}
+      <div class="ds-meta-strip"></div>
+      <div class="ds-moodpop" hidden></div>
+      <div class="ds-weatherpop" hidden></div>
+      <div class="ds-asr-slot" hidden></div>
       <div class="ds-bar">
-        ${init && !init.hasHeader ? "" : this.ib("sub", "heading", "\u526F\u6807\u9898", isSheet ? "\u6807\u9898" : "")}${this.ib("tags", "hash", "\u6807\u7B7E", isSheet ? "\u6807\u7B7E" : "")}${this.ib("img", "image", "\u63D2\u5165\u56FE\u7247", isSheet ? "\u63D2\u56FE" : "")}${this.ib("rec", "mic", "\u5F55\u97F3")}
+        ${init && !init.hasHeader ? "" : this.ib("sub", "heading", "\u526F\u6807\u9898", isSheet ? "\u6807\u9898" : "")}${this.ib("tags", "hash", "\u6807\u7B7E", isSheet ? "\u6807\u7B7E" : "")}${this.ib("img", "image", "\u63D2\u5165\u56FE\u7247", isSheet ? "\u63D2\u56FE" : "")}${this.ib("rec", "mic", "\u8BED\u97F3\u8F6C\u6587\u5B57", isSheet ? "\u8BED\u97F3" : "")}
         <span class="ds-sp"></span>
         ${isSheet ? '<span class="ds-wc" aria-live="polite" hidden></span>' : ""}
         ${this.ib("pv", "file-text", "\u9884\u89C8\u5C06\u5199\u5165\u7684\u5185\u5BB9")}
@@ -669,6 +2088,7 @@ var Composer = class {
     this.bind();
     this.renderFields();
     this.renderQuickTags();
+    this.renderMetaStrip();
     this.autosize();
     this.update();
     if (this.inline && !this.el.ownerDocument.defaultView.matchMedia("(prefers-reduced-motion: reduce)").matches) {
@@ -775,11 +2195,157 @@ var Composer = class {
       const [y, m, d] = ymdStr.split("-").map(Number);
       this.when = new Date(y, m - 1, d, 12, 0);
       this.buji = true;
+      if (this.weather && this.weatherAuto) {
+        this.weather = null;
+        this.weatherAuto = false;
+      }
     }
     const tp = this.q(".ds-timepop");
     if (tp) tp.hidden = true;
     this.renderQuickTags();
+    this.renderMetaStrip();
     this.update();
+  }
+  renderMetaStrip() {
+    const el = this.q(".ds-meta-strip");
+    if (!el) return;
+    const moodTxt = this.mood || "\u5FC3\u60C5";
+    const wLabel = formatWeatherLabel(this.weather);
+    const wTxt = this.weatherBusy ? "\u83B7\u53D6\u5929\u6C14\u4E2D\u2026" : wLabel || "\u5730\u70B9\u5929\u6C14";
+    el.innerHTML = `<button type="button" class="ds-mchip${this.mood ? " is-set" : ""}${this.moodOpen ? " is-open" : ""}" data-a="mood"><span data-icon="smile"></span><span>${esc(moodTxt)}</span>${this.mood ? '<span class="ds-mchip-x" data-a="clearmood"><span data-icon="x"></span><span class="ds-sr-only">\u6E05\u9664\u5FC3\u60C5</span></span>' : ""}</button><button type="button" class="ds-mchip${wLabel ? " is-set" : ""}${this.weatherOpen ? " is-open" : ""}" data-a="weather"><span data-icon="cloud-sun"></span><span>${esc(wTxt)}</span>${wLabel ? '<span class="ds-mchip-x" data-a="clearweather"><span data-icon="x"></span><span class="ds-sr-only">\u6E05\u9664\u5929\u6C14</span></span>' : ""}</button>`;
+    el.querySelectorAll("[data-icon]").forEach((ic) => icon(ic, ic.dataset.icon));
+  }
+  renderMoodPop() {
+    const pop = this.q(".ds-moodpop");
+    if (!pop) return;
+    pop.hidden = !this.moodOpen;
+    if (!this.moodOpen) {
+      pop.innerHTML = "";
+      return;
+    }
+    const isCustom = !!this.mood && !MOOD_PRESETS.includes(this.mood);
+    pop.innerHTML = `<div class="ds-mood-grid">${MOOD_PRESETS.map((m) => `<button type="button" class="ds-mood-pill${this.mood === m ? " is-on" : ""}" data-a="pickmood" data-m="${esc(m)}">${esc(m)}</button>`).join("")}</div>
+      <div class="ds-mood-custom"><input type="text" class="ds-mood-inp" maxlength="12" placeholder="\u81EA\u5B9A\u4E49\u5FC3\u60C5\uFF08\u6700\u591A 12 \u5B57\uFF09" value="${esc(isCustom ? this.mood : "")}"><button type="button" class="ds-asr-btn is-primary" data-a="applymood">\u786E\u5B9A</button>${this.mood ? '<button type="button" class="ds-asr-btn is-subtle" data-a="clearmood">\u6E05\u9664</button>' : ""}</div>`;
+  }
+  renderWeatherPop() {
+    const pop = this.q(".ds-weatherpop");
+    if (!pop) return;
+    pop.hidden = !this.weatherOpen;
+    if (!this.weatherOpen) {
+      pop.innerHTML = "";
+      return;
+    }
+    const curCity = this.weather?.city || "";
+    const curCond = this.weather?.condition || "";
+    const curTemp = Number.isFinite(this.weather?.temperature) ? String(Math.round(this.weather.temperature)) : "";
+    const condOpts = ['<option value="">\u9009\u62E9\u5929\u6C14</option>', ...WEATHER_CONDITIONS.map((c) => `<option value="${esc(c)}"${curCond === c ? " selected" : ""}>${esc(c)}</option>`)].join("");
+    const resHtml = this.weatherResults.length ? `<div class="ds-w-results">${this.weatherResults.map((p, i) => `<button type="button" class="ds-w-item" data-a="pickplace" data-pi="${i}"><b>${esc(p.label)}</b><span>${esc(p.detail || "")}</span></button>`).join("")}</div>` : "";
+    pop.innerHTML = `<div class="ds-w-top">
+        <button type="button" class="ds-asr-btn is-primary" data-a="autoweather"${this.weatherBusy ? " disabled" : ""}>${this.weatherBusy ? "\u5B9A\u4F4D\u4E2D\u2026" : this.buji ? "\u67E5\u8865\u8BB0\u65F6\u523B\u5929\u6C14" : "\u81EA\u52A8\u83B7\u53D6\u5F53\u524D\u5929\u6C14"}</button>
+        ${this.weather ? '<button type="button" class="ds-asr-btn is-subtle" data-a="clearweather">\u79FB\u9664</button>' : ""}
+      </div>
+      <div class="ds-w-search">
+        <input type="text" class="ds-w-q" placeholder="\u641C\u7D22\u57CE\u5E02\u6216\u533A\u57DF\uFF08\u5982 \u5F90\u5DDE / \u897F\u6E56\u533A\uFF09" value="${esc(this.weatherQuery)}">
+        <button type="button" class="ds-asr-btn" data-a="searchplace"${this.weatherBusy ? " disabled" : ""}>\u641C\u7D22</button>
+      </div>
+      ${resHtml}
+      <div class="ds-w-manual">
+        <input type="text" class="ds-w-city" maxlength="60" placeholder="\u624B\u586B\u5730\u70B9" value="${esc(curCity)}">
+        <select class="ds-w-cond">${condOpts}</select>
+        <input type="number" class="ds-w-temp" min="-60" max="60" step="1" placeholder="\xB0C" value="${esc(curTemp)}">
+        <button type="button" class="ds-asr-btn" data-a="applyweather">\u5E94\u7528</button>
+      </div>`;
+  }
+  async autoFetchWeatherIfEnabled() {
+    if (this.mode !== "new" || this.buji || this.weather || this.weatherBusy) return;
+    const cfg = this.host.weatherConfig?.();
+    const svc = this.host.weatherService?.();
+    if (!cfg?.autoFetch || !svc) return;
+    await this.fetchCurrentLocationWeather(true);
+  }
+  async fetchCurrentLocationWeather(silent = false) {
+    const svc = this.host.weatherService?.();
+    if (!svc || this.weatherBusy) return;
+    const cfg = this.host.weatherConfig?.() || { locationMode: "city" };
+    this.weatherBusy = true;
+    this.renderMetaStrip();
+    if (this.weatherOpen) this.renderWeatherPop();
+    try {
+      const pos = await svc.getCurrentCoarsePosition();
+      const targetAt = this.when ? this.when.toISOString() : null;
+      const snap = await svc.lookup(pos, { at: targetAt, locationMode: cfg.locationMode });
+      this.weather = snap;
+      this.weatherAuto = !this.buji;
+      this.weatherOpen = false;
+      this.weatherResults = [];
+      this.renderMetaStrip();
+      this.renderWeatherPop();
+      this.update();
+    } catch (err) {
+      if (!silent) new import_obsidian.Notice(err?.message || "\u83B7\u53D6\u5929\u6C14\u5931\u8D25");
+    } finally {
+      this.weatherBusy = false;
+      if (this.box?.isConnected) {
+        this.renderMetaStrip();
+        if (this.weatherOpen) this.renderWeatherPop();
+      }
+    }
+  }
+  async runPlaceSearch() {
+    const svc = this.host.weatherService?.();
+    if (!svc || this.weatherBusy) return;
+    const q = (this.q(".ds-w-q")?.value || this.weatherQuery || "").trim();
+    this.weatherQuery = q;
+    if (!q) return;
+    const cfg = this.host.weatherConfig?.() || { locationMode: "city" };
+    this.weatherBusy = true;
+    this.renderWeatherPop();
+    try {
+      this.weatherResults = await svc.searchPlaces(q, cfg.locationMode);
+      if (!this.weatherResults.length) new import_obsidian.Notice("\u672A\u627E\u5230\u5339\u914D\u5730\u70B9\uFF0C\u53EF\u76F4\u63A5\u624B\u586B");
+    } catch (err) {
+      new import_obsidian.Notice(err?.message || "\u641C\u7D22\u5730\u70B9\u5931\u8D25");
+    } finally {
+      this.weatherBusy = false;
+      if (this.box?.isConnected && this.weatherOpen) this.renderWeatherPop();
+    }
+  }
+  async selectSearchedPlace(idx) {
+    const place = this.weatherResults[idx];
+    const svc = this.host.weatherService?.();
+    if (!place || !svc || this.weatherBusy) return;
+    const cfg = this.host.weatherConfig?.() || { locationMode: "city" };
+    this.weatherBusy = true;
+    this.renderMetaStrip();
+    this.renderWeatherPop();
+    try {
+      const targetAt = this.when ? this.when.toISOString() : null;
+      const snap = await svc.lookup(
+        { latitude: place.latitude, longitude: place.longitude },
+        { at: targetAt, locationMode: cfg.locationMode, cityOverride: place.label }
+      );
+      this.weather = snap;
+      this.weatherAuto = false;
+      this.weatherOpen = false;
+      this.weatherResults = [];
+      this.renderMetaStrip();
+      this.renderWeatherPop();
+      this.update();
+    } catch {
+      this.weather = normalizeWeather({ city: place.label, condition: "", temperature: null, manual: true });
+      this.weatherAuto = false;
+      this.weatherOpen = false;
+      this.renderMetaStrip();
+      this.renderWeatherPop();
+      this.update();
+      new import_obsidian.Notice("\u5DF2\u586B\u5165\u5730\u70B9\uFF0C\u5929\u6C14\u67E5\u8BE2\u6682\u65F6\u4E0D\u53EF\u7528");
+    } finally {
+      this.weatherBusy = false;
+      if (this.box?.isConnected) {
+        this.renderMetaStrip();
+        if (this.weatherOpen) this.renderWeatherPop();
+      }
+    }
   }
   renderQuickTags() {
     const qel = this.q(".ds-qtags");
@@ -819,6 +2385,23 @@ var Composer = class {
         dismissed = true;
       }
     }
+    if (keep !== "mood" && this.moodOpen) {
+      this.moodOpen = false;
+      this.renderMoodPop();
+      this.renderMetaStrip();
+      dismissed = true;
+    }
+    if (keep !== "weather" && this.weatherOpen) {
+      this.weatherOpen = false;
+      this.renderWeatherPop();
+      this.renderMetaStrip();
+      dismissed = true;
+    }
+    if (keep !== "asr" && this.asrSetupOpen && this.host.asr?.()?.state?.status !== "downloading") {
+      this.asrSetupOpen = false;
+      this.renderAsrSlot();
+      dismissed = true;
+    }
     if (keep !== "pv") this.q('[data-a="pv"]')?.classList.remove("is-active");
     if (fieldsChanged) {
       this.renderFields();
@@ -830,7 +2413,7 @@ var Composer = class {
   }
   empty() {
     const txt = this.hasInlineImages() ? this.serializeBlocks() : (this.ta?.value || "");
-    return !txt.trim() && !this.tags.length && !this.atts.length && !this.sub.trim();
+    return !txt.trim() && !this.tags.length && !this.atts.length && !this.sub.trim() && !this.mood && !this.weather;
   }
   bind() {
     const b = this.box;
@@ -850,7 +2433,7 @@ var Composer = class {
       }
     }));
     b.addEventListener("focusout", () => window.setTimeout(() => {
-      if (this.mode === "new" && !b.contains(document.activeElement) && this.empty() && !this.rec) b.classList.remove("is-open");
+      if (this.mode === "new" && !b.contains(document.activeElement) && this.empty() && !this.rec && !this.dictation && !this.asrSetupOpen) b.classList.remove("is-open");
     }, 150));
     b.addEventListener("mousedown", (e) => {
       if (e.target.closest(".ds-tagpop button")) e.preventDefault();
@@ -924,6 +2507,18 @@ var Composer = class {
         e.preventDefault();
         this.dismissTools();
         this.ta?.focus();
+      }
+      if (t.classList.contains("ds-mood-inp") && e.key === "Enter" && !e.isComposing) {
+        e.preventDefault();
+        this.mood = normalizeMood(t.value);
+        this.moodOpen = false;
+        this.renderMoodPop();
+        this.renderMetaStrip();
+        this.update();
+      }
+      if (t.classList.contains("ds-w-q") && e.key === "Enter" && !e.isComposing) {
+        e.preventDefault();
+        void this.runPlaceSearch();
       }
       if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
         e.preventDefault();
@@ -1032,6 +2627,77 @@ var Composer = class {
       }
       if (a === "img") this.q(".ds-fileinput").click();
       if (a === "rec") void this.toggleRec();
+      if (a === "asr-download") void this.startAsrDownload();
+      if (a === "asr-cancel-dl") {
+        this.asrAutoStart = false;
+        this.host.asr?.()?.cancelDownload();
+      }
+      if (a === "asr-close-setup") {
+        this.asrAutoStart = false;
+        this.asrSetupOpen = false;
+        this.renderAsrSlot();
+      }
+      if (a === "asr-pause") this.toggleDictationPause();
+      if (a === "asr-done") void this.stopRec(false);
+      if (a === "asr-cancel") void this.stopRec(true);
+      if (a === "mood") {
+        this.dismissTools("mood");
+        this.moodOpen = !this.moodOpen;
+        this.renderMoodPop();
+        this.renderMetaStrip();
+      }
+      if (a === "pickmood") {
+        const m = normalizeMood(t.dataset.m || "");
+        this.mood = this.mood === m ? "" : m;
+        this.moodOpen = false;
+        this.renderMoodPop();
+        this.renderMetaStrip();
+        this.update();
+      }
+      if (a === "applymood") {
+        this.mood = normalizeMood(this.q(".ds-mood-inp")?.value || "");
+        this.moodOpen = false;
+        this.renderMoodPop();
+        this.renderMetaStrip();
+        this.update();
+      }
+      if (a === "clearmood") {
+        e.stopPropagation();
+        this.mood = "";
+        this.moodOpen = false;
+        this.renderMoodPop();
+        this.renderMetaStrip();
+        this.update();
+      }
+      if (a === "weather") {
+        this.dismissTools("weather");
+        this.weatherOpen = !this.weatherOpen;
+        this.renderWeatherPop();
+        this.renderMetaStrip();
+      }
+      if (a === "autoweather") void this.fetchCurrentLocationWeather(false);
+      if (a === "searchplace") void this.runPlaceSearch();
+      if (a === "pickplace") void this.selectSearchedPlace(Number(t.dataset.pi));
+      if (a === "applyweather") {
+        const city = this.q(".ds-w-city")?.value || "";
+        const cond = this.q(".ds-w-cond")?.value || "";
+        const tempRaw = this.q(".ds-w-temp")?.value;
+        this.weather = normalizeWeather({ city, condition: cond, temperature: tempRaw === "" ? null : Number(tempRaw), manual: true });
+        this.weatherAuto = false;
+        this.weatherOpen = false;
+        this.renderWeatherPop();
+        this.renderMetaStrip();
+        this.update();
+      }
+      if (a === "clearweather") {
+        e.stopPropagation();
+        this.weather = null;
+        this.weatherAuto = false;
+        this.weatherOpen = false;
+        this.renderWeatherPop();
+        this.renderMetaStrip();
+        this.update();
+      }
       if (a === "time") {
         this.dismissTools("time");
         const p = this.q(".ds-timepop");
@@ -1242,65 +2908,310 @@ var Composer = class {
       }
     }));
   }
-  async toggleRec() {
-    const btn = this.q("[data-a=rec]");
-    if (this.rec) {
-      this.stopRec(false);
-      return;
-    }
-    const vt = pickVoiceType();
-    if (!vt || !navigator.mediaDevices?.getUserMedia) {
-      new import_obsidian.Notice("\u8FD9\u53F0\u8BBE\u5907\u4E0D\u652F\u6301\u5F55\u97F3");
-      return;
-    }
-    let stream;
-    try {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    } catch {
-      new import_obsidian.Notice("\u65E0\u6CD5\u4F7F\u7528\u9EA6\u514B\u98CE\uFF1A\u8BF7\u5728\u7CFB\u7EDF\u8BBE\u7F6E\u91CC\u5141\u8BB8 Obsidian \u4F7F\u7528\u9EA6\u514B\u98CE");
-      return;
-    }
-    const mr = vt[0] ? new MediaRecorder(stream, { mimeType: vt[0] }) : new MediaRecorder(stream);
-    const rec = { mr, chunks: [], t0: Date.now(), timer: 0, stream, ext: vt[1], type: vt[0] };
-    mr.ondataavailable = (e) => {
-      if (e.data.size) rec.chunks.push(e.data);
-    };
-    mr.onstop = () => {
-      stream.getTracks().forEach((t) => t.stop());
-      if (rec.discard) return;
-      const type = mr.mimeType || rec.type || "audio/webm";
-      const ext = /mp4|m4a|aac/.test(type) ? "m4a" : /ogg/.test(type) ? "ogg" : "webm";
-      const blob = new Blob(rec.chunks, { type });
-      this.atts.push({ kind: "voice", blob, ext, url: URL.createObjectURL(blob), dur: (Date.now() - rec.t0) / 1e3 });
-      this.renderAtts();
-      this.update();
-    };
-    mr.start(500);
-    this.rec = rec;
-    btn.classList.add("is-rec");
-    btn.innerHTML = '<span class="ds-dot"></span><span class="ds-rt">0:00</span><span class="ds-stop" data-icon="square"></span>';
-    icon(btn.querySelector(".ds-stop"), "square");
-    rec.timer = window.setInterval(() => {
-      const s = btn.querySelector(".ds-rt");
-      if (s) s.textContent = fmtDur((Date.now() - rec.t0) / 1e3);
-    }, 500);
+  isDictating() {
+    return !!this.dictation;
   }
-  stopRec(discard) {
-    const r = this.rec;
-    if (!r) return;
-    this.rec = null;
-    window.clearInterval(r.timer);
-    r.discard = discard;
-    try {
-      r.mr.stop();
-    } catch {
-      r.stream.getTracks().forEach((t) => t.stop());
-    }
+  ensureAsrSubscribed() {
+    if (this.asrUnsub) return;
+    const asr = this.host.asr?.();
+    if (!asr?.subscribe) return;
+    this.asrUnsub = asr.subscribe((st) => {
+      if (!this.box?.isConnected) return;
+      if (this.asrAutoStart && st.status === "ready") {
+        this.asrAutoStart = false;
+        this.asrSetupOpen = false;
+        this.renderAsrSlot();
+        new import_obsidian.Notice("\u79BB\u7EBF\u8BED\u97F3\u6A21\u578B\u5DF2\u5C31\u7EEA\uFF0C\u5F00\u59CB\u542C\u5199");
+        void this.startDictation(asr);
+        return;
+      }
+      if (this.asrAutoStart && (st.status === "error" || st.status === "not_downloaded")) {
+        this.asrAutoStart = false;
+      }
+      if (this.asrSetupOpen || this.dictation) this.renderAsrSlot();
+    });
+  }
+  async startAsrDownload() {
+    const asr = this.host.asr?.();
+    if (!asr) return;
+    this.ensureAsrSubscribed();
+    this.asrSetupOpen = true;
+    this.asrAutoStart = true;
+    this.renderAsrSlot();
+    await asr.downloadModels();
+  }
+  dictationElapsedSec() {
+    const d = this.dictation;
+    if (!d) return 0;
+    const extra = d.phase === "listening" && d.t0 ? Math.max(0, Date.now() - d.t0) : 0;
+    return (d.accMs + extra) / 1e3;
+  }
+  updateRecButton() {
     const btn = this.q("[data-a=rec]");
-    if (btn) {
-      btn.classList.remove("is-rec");
-      btn.innerHTML = '<span data-icon="mic"></span><span class="ds-sr-only">\u5F55\u97F3</span>';
+    if (!btn) return;
+    const isSheet = this.mode === "new" || this.sheet;
+    const d = this.dictation;
+    if (d) {
+      btn.classList.add("is-rec");
+      btn.classList.toggle("is-paused", d.phase === "paused");
+      const label = d.phase === "preparing" ? "\u51C6\u5907\u4E2D" : d.phase === "finalizing" ? "\u6574\u7406\u4E2D" : fmtDur(this.dictationElapsedSec());
+      btn.innerHTML = `<span class="ds-dot"></span><span class="ds-rt">${esc(label)}</span><span class="ds-stop" data-icon="square"></span>`;
+      icon(btn.querySelector(".ds-stop"), "square");
+    } else {
+      btn.classList.remove("is-rec", "is-paused");
+      btn.innerHTML = `<span data-icon="mic"></span>${isSheet ? '<span class="ds-ib-txt">\u8BED\u97F3</span>' : '<span class="ds-sr-only">\u8BED\u97F3\u8F6C\u6587\u5B57</span>'}`;
       icon(btn.querySelector("[data-icon]"), "mic");
+    }
+  }
+  renderAsrSlot() {
+    const slot = this.q(".ds-asr-slot");
+    if (!slot) return;
+    const d = this.dictation;
+    if (d) {
+      slot.hidden = false;
+      const lvl = d.phase === "listening" ? Math.max(0.12, Math.min(1, d.level || 0.12)) : 0.12;
+      const h1 = Math.round(5 + lvl * 9);
+      const h2 = Math.round(6 + lvl * 12);
+      const h3 = Math.round(4 + lvl * 8);
+      const statusTxt = d.phase === "preparing"
+        ? "\u6B63\u5728\u52A0\u8F7D\u79BB\u7EBF\u6A21\u578B\u2026"
+        : d.phase === "finalizing"
+        ? "\u6B63\u5728\u6574\u7406\u5206\u6BB5\u2026"
+        : d.phase === "paused"
+        ? `\u5DF2\u6682\u505C \xB7 ${fmtDur(this.dictationElapsedSec())}`
+        : `\u79BB\u7EBF\u542C\u5199\u4E2D \xB7 ${fmtDur(this.dictationElapsedSec())}`;
+      const disabled = d.phase === "preparing" || d.phase === "finalizing";
+      slot.innerHTML = `<div class="ds-asr-bar${d.phase === "paused" ? " is-paused" : ""}${d.phase === "finalizing" ? " is-finalizing" : ""}">
+        <span class="ds-asr-meter" aria-hidden="true"><i style="height:${h1}px"></i><i style="height:${h2}px"></i><i style="height:${h3}px"></i></span>
+        <span class="ds-asr-status">${esc(d.warn || statusTxt)}</span>
+        <span class="ds-sp"></span>
+        <button type="button" class="ds-asr-btn" data-a="asr-pause"${disabled ? " disabled" : ""}>${d.phase === "paused" ? "\u7EE7\u7EED" : "\u6682\u505C"}</button>
+        <button type="button" class="ds-asr-btn is-primary" data-a="asr-done"${d.phase === "finalizing" ? " disabled" : ""}>\u5B8C\u6210</button>
+        <button type="button" class="ds-asr-btn is-subtle" data-a="asr-cancel"${d.phase === "finalizing" ? " disabled" : ""}>\u53D6\u6D88</button>
+      </div>`;
+      return;
+    }
+    if (!this.asrSetupOpen) {
+      slot.hidden = true;
+      slot.innerHTML = "";
+      return;
+    }
+    const asr = this.host.asr?.();
+    const st = asr?.state || { status: "not_downloaded", progress: 0, stage: "", error: "" };
+    slot.hidden = false;
+    if (st.status === "downloading") {
+      const pct = Math.max(0, Math.min(100, Math.round((st.progress || 0) * 100)));
+      slot.innerHTML = `<div class="ds-asr-setup">
+        <div class="ds-asr-setup-row">
+          <span class="ds-asr-setup-txt">${esc(st.stage || "\u6B63\u5728\u4E0B\u8F7D\u79BB\u7EBF\u8BED\u97F3\u6A21\u578B\u2026")}</span>
+          <button type="button" class="ds-asr-btn is-subtle" data-a="asr-cancel-dl">\u53D6\u6D88</button>
+        </div>
+        <div class="ds-asr-prog"><i style="width:${pct}%"></i></div>
+      </div>`;
+      return;
+    }
+    const errHtml = st.status === "error" && st.error ? `<div class="ds-asr-err">${esc(st.error)}</div>` : "";
+    slot.innerHTML = `<div class="ds-asr-setup">
+      <div class="ds-asr-setup-row">
+        <span class="ds-asr-setup-txt">\u9996\u6B21\u4F7F\u7528\u9700\u4E0B\u8F7D TinyASR \u79BB\u7EBF\u4E2D\u6587\u6A21\u578B\uFF08\u7EA6 40 MB\uFF0C\u4EC5\u5B58\u672C\u673A\u7F13\u5B58\u4E0D\u540C\u6B65\uFF09</span>
+        <button type="button" class="ds-asr-btn is-primary" data-a="asr-download">\u7ACB\u5373\u4E0B\u8F7D</button>
+        <button type="button" class="ds-asr-btn is-subtle" data-a="asr-close-setup">\u5173\u95ED</button>
+      </div>
+      ${errHtml}
+    </div>`;
+  }
+  applyDictationSnapshot(d, snap, isFinal) {
+    if (!d || !this.box?.isConnected) return;
+    const blk = this.blocks.find((x) => x.id === d.blockId && x.type === "text") || this.blocks.find((x) => x.type === "text");
+    if (!blk) return;
+    const ta = this.box.querySelector(`textarea.ds-body[data-block-id="${blk.id}"]`) || this.ta;
+    const currentText = ta ? ta.value : blk.text;
+    const { text, changed } = d.sync.apply(snap, currentText, isFinal);
+    if (!changed) return;
+    blk.text = text;
+    if (ta) {
+      ta.value = text;
+      this.ta = ta;
+      this.activeBlockId = blk.id;
+      this.activeCaret = text.length;
+      this.autosize(ta);
+      this.scrollCaretIntoView(ta, { align: "nearest", pos: text.length });
+    }
+    this.update();
+  }
+  async startDictation(asr) {
+    if (this.dictation) return;
+    this.ensureAsrSubscribed();
+    this.box.classList.add("is-open");
+    const targetBlk = this.blocks.find((x) => x.id === this.activeBlockId && x.type === "text") || this.blocks.find((x) => x.type === "text");
+    if (!targetBlk) return;
+    const ta = this.box.querySelector(`textarea.ds-body[data-block-id="${targetBlk.id}"]`) || this.ta;
+    if (ta) targetBlk.text = ta.value;
+    const sync = new InlineDictationTextSync();
+    sync.begin(targetBlk.text);
+    const mic = new TinyASRMicCapture();
+    const pendingChunks = [];
+    const d = {
+      phase: "preparing",
+      sessionId: 0,
+      mic,
+      sync,
+      blockId: targetBlk.id,
+      t0: 0,
+      accMs: 0,
+      timer: 0,
+      level: 0.12,
+      warn: "",
+      aborted: false
+    };
+    this.dictation = d;
+    this.asrSetupOpen = false;
+    this.updateRecButton();
+    this.renderAsrSlot();
+    this.update();
+    try {
+      await mic.start({
+        onChunk: (pcm) => {
+          if (d.aborted || this.dictation !== d) return;
+          if (d.sessionId) asr.pushAudio(d.sessionId, pcm);
+          else if (pendingChunks.length < 200) pendingChunks.push(pcm);
+        },
+        onLevel: (lvl) => {
+          if (d.aborted || this.dictation !== d) return;
+          d.level = d.level * 0.55 + lvl * 0.45;
+          const meter = this.q(".ds-asr-meter");
+          if (meter && d.phase === "listening") {
+            const bars = meter.querySelectorAll("i");
+            if (bars[0]) bars[0].style.height = `${Math.round(5 + d.level * 9)}px`;
+            if (bars[1]) bars[1].style.height = `${Math.round(6 + d.level * 12)}px`;
+            if (bars[2]) bars[2].style.height = `${Math.round(4 + d.level * 8)}px`;
+          }
+        },
+        onWarn: (msg) => {
+          if (d.aborted || this.dictation !== d) return;
+          d.warn = msg;
+          this.renderAsrSlot();
+        }
+      });
+      if (d.aborted || this.dictation !== d) {
+        mic.stop();
+        return;
+      }
+      const lang = this.host.asrLanguage?.() || "zh";
+      const sessionId = await asr.startSession({
+        lang,
+        onSnapshot: (snap, isFinal) => {
+          if (d.aborted) return;
+          this.applyDictationSnapshot(d, snap, isFinal);
+        },
+        onError: (msg) => {
+          if (this.dictation !== d) return;
+          new import_obsidian.Notice(`\u79BB\u7EBF\u8BED\u97F3\u8BC6\u522B\u5F02\u5E38\uFF1A${msg}`);
+          void this.stopRec(true);
+        }
+      });
+      if (d.aborted || this.dictation !== d) {
+        mic.stop();
+        asr.cancelSession(sessionId);
+        return;
+      }
+      d.sessionId = sessionId;
+      d.phase = "listening";
+      d.t0 = Date.now();
+      for (const chunk of pendingChunks.splice(0)) asr.pushAudio(sessionId, chunk);
+      d.timer = window.setInterval(() => {
+        if (this.dictation !== d || d.phase !== "listening") return;
+        const tStr = fmtDur(this.dictationElapsedSec());
+        const rt = this.q("[data-a=rec] .ds-rt");
+        if (rt) rt.textContent = tStr;
+        const stEl = this.q(".ds-asr-status");
+        if (stEl && !d.warn) stEl.textContent = `\u79BB\u7EBF\u542C\u5199\u4E2D \xB7 ${tStr}`;
+      }, 500);
+      this.updateRecButton();
+      this.renderAsrSlot();
+    } catch (err) {
+      d.aborted = true;
+      window.clearInterval(d.timer);
+      mic.stop();
+      if (d.sessionId) asr.cancelSession(d.sessionId);
+      if (this.dictation === d) this.dictation = null;
+      this.updateRecButton();
+      this.renderAsrSlot();
+      this.update();
+      new import_obsidian.Notice(err?.message || "\u65E0\u6CD5\u542F\u52A8\u79BB\u7EBF\u8BED\u97F3\u8F6C\u6587\u5B57");
+    }
+  }
+  toggleDictationPause() {
+    const d = this.dictation;
+    if (!d || d.phase === "preparing" || d.phase === "finalizing") return;
+    if (d.phase === "listening") {
+      if (d.t0) d.accMs += Math.max(0, Date.now() - d.t0);
+      d.t0 = 0;
+      d.phase = "paused";
+      d.mic.setPaused(true);
+    } else if (d.phase === "paused") {
+      d.t0 = Date.now();
+      d.phase = "listening";
+      d.mic.setPaused(false);
+    }
+    this.updateRecButton();
+    this.renderAsrSlot();
+  }
+  async toggleRec() {
+    if (this.dictation) {
+      if (this.dictation.phase === "finalizing") return;
+      await this.stopRec(false);
+      return;
+    }
+    const asr = this.host.asr?.();
+    if (!asr) {
+      new import_obsidian.Notice("\u79BB\u7EBF\u8BED\u97F3\u5F15\u64CE\u672A\u521D\u59CB\u5316");
+      return;
+    }
+    this.ensureAsrSubscribed();
+    const st = await asr.refreshState();
+    if (st.status !== "ready") {
+      this.asrSetupOpen = true;
+      this.box.classList.add("is-open");
+      this.renderAsrSlot();
+      return;
+    }
+    await this.startDictation(asr);
+  }
+  async stopRec(discard) {
+    const d = this.dictation;
+    if (!d) return;
+    const asr = this.host.asr?.();
+    window.clearInterval(d.timer);
+    d.timer = 0;
+    if (d.phase === "listening" && d.t0) {
+      d.accMs += Math.max(0, Date.now() - d.t0);
+      d.t0 = 0;
+    }
+    d.mic.stop();
+    if (discard || !d.sessionId) {
+      d.aborted = true;
+      if (d.sessionId) asr?.cancelSession(d.sessionId);
+      if (this.dictation === d) this.dictation = null;
+      this.updateRecButton();
+      this.renderAsrSlot();
+      this.update();
+      return;
+    }
+    d.phase = "finalizing";
+    this.updateRecButton();
+    this.renderAsrSlot();
+    try {
+      await asr?.finishSession(d.sessionId);
+    } catch (err) {
+      new import_obsidian.Notice(`\u6574\u7406\u8BED\u97F3\u5931\u8D25\uFF1A${err?.message || err}`);
+    } finally {
+      if (this.dictation === d) this.dictation = null;
+      if (this.box?.isConnected) {
+        this.updateRecButton();
+        this.renderAsrSlot();
+        this.update();
+      }
     }
   }
   /* ---- 状态 ---- */
@@ -1322,14 +3233,21 @@ var Composer = class {
     if (this.mode === "new" && this.buji && !/补记/.test(sub)) {
       sub = sub ? `\u8865\u8BB0 \xB7 ${sub}` : "\u8865\u8BB0";
     }
-    return { body, sub, tags, when: this.when, buji: this.mode === "new" && !!this.buji, atts: this.atts };
+    return { body, sub, tags, mood: this.mood, weather: this.weather, when: this.when, buji: this.mode === "new" && !!this.buji, atts: this.atts };
   }
   editSignature() {
     const state = this.state();
-    return JSON.stringify({ body: state.body, sub: state.sub, tags: state.tags, atts: state.atts.map((attachment) => ({ kind: attachment.kind, ext: attachment.ext, url: attachment.url })) });
+    return JSON.stringify({
+      body: state.body,
+      sub: state.sub,
+      tags: state.tags,
+      mood: state.mood || "",
+      weather: formatWeatherLabel(state.weather),
+      atts: state.atts.map((attachment) => ({ kind: attachment.kind, ext: attachment.ext, url: attachment.url }))
+    });
   }
   isDirty() {
-    return this.mode === "edit" && (this.editSignature() !== this.initialEditState || !!this.rec);
+    return this.mode === "edit" && (this.editSignature() !== this.initialEditState || !!this.dictation || !!this.rec);
   }
   exportDraft() {
     const body = (this.hasInlineImages()
@@ -1337,18 +3255,22 @@ var Composer = class {
       : (this.ta?.value || "")).replace(/\s+$/, "");
     const sub = this.sub.trim();
     const tags = [...this.tags];
-    if (!body && !sub && !tags.length && !this.buji && !this.when) return null;
-    return { body, sub, tags, when: this.when ? this.when.toISOString() : null, buji: !!this.buji };
+    const mood = normalizeMood(this.mood);
+    const weather = normalizeWeather(this.weather);
+    if (!body && !sub && !tags.length && !mood && !weather && !this.buji && !this.when) return null;
+    return { body, sub, tags, mood, weather, when: this.when ? this.when.toISOString() : null, buji: !!this.buji };
   }
   restoreDraft(draft) {
     if (!draft || typeof draft !== "object") return false;
     const body = typeof draft.body === "string" ? draft.body : "";
     const sub = typeof draft.sub === "string" ? draft.sub : "";
     const tags = Array.isArray(draft.tags) ? dedupe(draft.tags.map(normTag).filter(okTag)) : [];
+    const mood = normalizeMood(draft.mood || "");
+    const weather = normalizeWeather(draft.weather || null);
     const when = draft.when ? new Date(draft.when) : null;
     const validWhen = when && !isNaN(when.getTime()) ? when : null;
     const buji = !!draft.buji;
-    if (!body && !sub && !tags.length && !validWhen && !buji) return false;
+    if (!body && !sub && !tags.length && !mood && !weather && !validWhen && !buji) return false;
     this.blocks = [{ id: "b" + (++this.nextBlockUid), type: "text", text: body }];
     this.activeBlockId = this.blocks[0].id;
     this.activeCaret = body.length;
@@ -1356,11 +3278,15 @@ var Composer = class {
     this.subOpen = !!sub;
     this.tags = tags;
     this.tagsOpen = false;
+    this.mood = mood;
+    this.weather = weather;
+    this.weatherAuto = false;
     this.when = validWhen;
     this.buji = buji;
     this.renderBlocks();
     this.renderFields();
     this.renderQuickTags();
+    this.renderMetaStrip();
     this.autosize();
     this.update();
     return true;
@@ -1426,8 +3352,8 @@ var Composer = class {
     }
   }
   async send() {
-    if (this.busy || this.rec) {
-      if (this.rec) new import_obsidian.Notice("\u5148\u7ED3\u675F\u5F55\u97F3");
+    if (this.busy || this.dictation || this.rec) {
+      if (this.dictation || this.rec) new import_obsidian.Notice("\u8BF7\u5148\u70B9\u51FB\u300C\u5B8C\u6210\u300D\u7ED3\u675F\u8BED\u97F3\u8F93\u5165");
       return;
     }
     const st = this.state();
@@ -1447,6 +3373,11 @@ var Composer = class {
         this.activeBlockId = this.blocks[0].id;
         this.activeCaret = 0;
         this.sub = "";
+        this.mood = "";
+        this.weather = null;
+        this.weatherAuto = false;
+        this.weatherResults = [];
+        this.moodOpen = this.weatherOpen = false;
         this.when = null;
         this.buji = false;
         this.subOpen = this.tagsOpen = false;
@@ -1454,6 +3385,9 @@ var Composer = class {
         this.renderAtts();
         this.renderFields();
         this.renderQuickTags();
+        this.renderMetaStrip();
+        this.renderMoodPop();
+        this.renderWeatherPop();
         this.autosize();
         const pv = this.q(".ds-preview");
         if (pv) pv.hidden = true;
@@ -1664,6 +3598,107 @@ function extractCardImages(html) {
   while ((m = re.exec(html))) imgs.push({ url: m[1], path: m[2] });
   return imgs;
 }
+function buildAtlasSummary(days, todayYmd, weeks = 18) {
+  const list = Array.isArray(days) ? days : [];
+  const sections = list.flatMap((d) => d.sections || []);
+  const totalChars = sections.reduce((sum, s) => sum + countDiaryChars(s.content || s.text), 0);
+  const moodMap = /* @__PURE__ */ new Map();
+  const tagMap = /* @__PURE__ */ new Map();
+  const ymMap = /* @__PURE__ */ new Map();
+  const byDateCount = /* @__PURE__ */ new Map();
+  for (const d of list) {
+    const cnt = (d.sections || []).length;
+    if (!cnt) continue;
+    byDateCount.set(d.date, cnt);
+    const ym = d.date.slice(0, 7);
+    const cur = ymMap.get(ym) || { ym, year: ym.slice(0, 4), month: +ym.slice(5, 7), count: 0, days: 0 };
+    cur.count += cnt;
+    cur.days += 1;
+    ymMap.set(ym, cur);
+  }
+  for (const s of sections) {
+    if (s.mood) moodMap.set(s.mood, (moodMap.get(s.mood) || 0) + 1);
+    for (const t of s.allTags || s.tags || []) tagMap.set(t, (tagMap.get(t) || 0) + 1);
+  }
+  const moodCounts = [...moodMap.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  const tagCounts = [...tagMap.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  const yearMap = /* @__PURE__ */ new Map();
+  for (const item of [...ymMap.values()].sort((a, b) => b.ym.localeCompare(a.ym))) {
+    const arr = yearMap.get(item.year) || [];
+    arr.push(item);
+    yearMap.set(item.year, arr);
+  }
+  const yearMonths = [...yearMap.entries()].sort((a, b) => b[0].localeCompare(a[0])).map(([year, months]) => ({ year, months }));
+  const counts = [...byDateCount.values()].sort((a, b) => a - b);
+  const q1 = counts[Math.floor((counts.length - 1) * 0.33)] || 1;
+  const q2 = counts[Math.floor((counts.length - 1) * 0.72)] || 2;
+  const levelOf = (n) => n <= 0 ? 0 : n <= q1 ? 1 : n <= q2 ? 2 : 3;
+  const anchorStr = [todayYmd, list[0]?.date || todayYmd].filter(Boolean).sort().pop() || todayYmd;
+  const end = parseYmd(anchorStr);
+  const start = new Date(end);
+  start.setDate(end.getDate() - end.getDay() - 7 * (weeks - 1));
+  const last = new Date(end);
+  last.setDate(end.getDate() + (6 - end.getDay()));
+  const heatmap = [];
+  for (let d = new Date(start); d <= last; d.setDate(d.getDate() + 1)) {
+    const k = ymd(d);
+    const n = byDateCount.get(k) || 0;
+    heatmap.push({ date: k, count: n, level: levelOf(n), isToday: k === todayYmd });
+  }
+  return {
+    dayCount: byDateCount.size,
+    entryCount: sections.length,
+    totalChars,
+    moodKindCount: moodCounts.length,
+    moodCounts,
+    tagCounts,
+    yearMonths,
+    heatmap,
+    weeks
+  };
+}
+function findThrowbackEntries(days, todayYmd) {
+  const list = Array.isArray(days) ? days : [];
+  if (!todayYmd || !/^\d{4}-\d{2}-\d{2}$/.test(todayYmd)) return [];
+  const todayDt = parseYmd(todayYmd);
+  const curYear = +todayYmd.slice(0, 4);
+  const curMd = todayYmd.slice(5);
+  const byDate = new Map(list.map((d) => [d.date, d]));
+  const out = [];
+  const seenDates = /* @__PURE__ */ new Set();
+  for (const d of list) {
+    if (!d.sections?.length || d.date === todayYmd) continue;
+    if (d.date.slice(5) === curMd && d.date.slice(0, 4) !== todayYmd.slice(0, 4)) {
+      const diffY = curYear - +d.date.slice(0, 4);
+      if (diffY > 0) {
+        seenDates.add(d.date);
+        out.push({ label: `\u90A3\u5E74\u4ECA\u65E5 \xB7 ${diffY} \u5E74\u524D`, date: d.date, section: d.sections[0] });
+      }
+    }
+  }
+  for (const [offsetDays, label] of [[30, "30 \u5929\u524D"], [90, "90 \u5929\u524D"], [180, "\u534A\u5E74\u524D"]]) {
+    const dt = new Date(todayDt.getTime());
+    dt.setDate(dt.getDate() - offsetDays);
+    const k = ymd(dt);
+    if (seenDates.has(k)) continue;
+    const hit = byDate.get(k);
+    if (hit?.sections?.length) {
+      seenDates.add(k);
+      out.push({ label, date: k, section: hit.sections[0] });
+    }
+  }
+  return out;
+}
+function pickRandomEntry(sections, excludeKey = null, rng = Math.random) {
+  const list = Array.isArray(sections) ? sections : [];
+  if (!list.length) return null;
+  const pool = list.length > 1 && excludeKey
+    ? list.filter((s) => `${s.path}#${s.idx}` !== excludeKey)
+    : list;
+  const active = pool.length ? pool : list;
+  const idx = Math.floor(Math.max(0, Math.min(0.999999, rng())) * active.length);
+  return active[idx] || active[0];
+}
 var CLAMP_PX = 166;
 var VIEW_TYPE = "diary-stream-view";
 var BaseModal = import_obsidian3.Modal || null;
@@ -1758,7 +3793,7 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
     __publicField(this, "root");
     __publicField(this, "composer", null);
     __publicField(this, "editComposer", null);
-    __publicField(this, "S", { q: "", filter: "", tag: null, date: null, month: null, editing: null, menu: null, confirm: null, limit: 30, showCal: false, sheet: null, searchOpen: false });
+    __publicField(this, "S", { q: "", filter: "", tag: null, mood: null, date: null, month: null, editing: null, menu: null, confirm: null, limit: 30, showCal: false, sheet: null, searchOpen: false });
     __publicField(this, "pending", false);
     __publicField(this, "off", null);
     __publicField(this, "ro", null);
@@ -1798,6 +3833,7 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
     __publicField(this, "lastWriteKbInset", -1);
     __publicField(this, "lastBlocksH", 0);
     __publicField(this, "pendingCaretAlign", null);
+    __publicField(this, "atlasRandomKey", null);
     __publicField(this, "onSearchOutside", (e) => {
       if (!this.S.searchOpen || this.searchModal?.open || this.S.editing || this.S.confirm || this.isSearchInteraction(e.target)) return;
       const win = this.root.ownerDocument.defaultView;
@@ -2171,19 +4207,23 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
       },
       tagCounts: () => this.tagCounts(),
       dayStartHour: () => this.settings.dayStartHour,
+      asr: () => this.plugin?.asr,
+      asrLanguage: () => this.settings?.asrLanguage || "zh",
+      weatherService: () => this.plugin?.weather,
+      weatherConfig: () => ({ autoFetch: !!this.settings?.weatherAutoFetch, locationMode: this.settings?.weatherLocationMode || "city" }),
       previewFor: (st) => {
         const text = this.store.texts.get(s.path);
         if (text == null) return null;
         try {
           const body = resolveInlineImages(st.body, st.atts, (a, i) => `${this.store.attFolder}/${a.kind === "img" ? "IMG" : "\u5F55\u97F3"}_\u2026${i ? "_" + i : ""}.${a.ext}`);
-          const out = planEdit(text, refOf(s), { sub: st.sub, body, tags: st.tags }, this.settings.dayStartHour, this.store.ownedFor(s.path));
-          return { path: s.path, created: false, text: out, mark: sectionLines({ time: s.time, timeDate: s.timeDate, sub: st.sub || (s.time ? "" : s.sub), body, tags: st.tags }, !s.hdr).join("\n") };
+          const out = planEdit(text, refOf(s), { sub: st.sub, body, tags: st.tags, mood: st.mood, weather: st.weather }, this.settings.dayStartHour, this.store.ownedFor(s.path));
+          return { path: s.path, created: false, text: out, mark: sectionLines({ time: s.time, timeDate: s.timeDate, sub: st.sub || (s.time ? "" : s.sub), body, tags: st.tags, mood: st.mood, weather: st.weather }, !s.hdr).join("\n") };
         } catch {
           return null;
         }
       },
       submit: async (st) => {
-        await this.store.edit(s, { sub: st.sub, body: st.body, tags: st.tags }, st.atts);
+        await this.store.edit(s, { sub: st.sub, body: st.body, tags: st.tags, mood: st.mood, weather: st.weather }, st.atts);
         this.S.editing = null;
         if (this.S.sheet === "edit") {
           this.editComposer?.destroy();
@@ -2196,7 +4236,7 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
       cancel: () => {
         this.requestEditExit("edit");
       }
-    }, "edit", { body: s.content, sub: s.sub, tags: s.tagLine, timeLabel: `${sectionTimeLabel(s) || "\u65E0\u65F6\u95F4"} \xB7 ${this.fmtDate(s.date)}`, hasHeader: !!s.hdr, inline, sheet });
+    }, "edit", { body: s.content, sub: s.sub, tags: s.tagLine, mood: s.mood || "", weather: s.weather || null, timeLabel: `${sectionTimeLabel(s) || "\u65E0\u65F6\u95F4"} \xB7 ${this.fmtDate(s.date)}`, hasHeader: !!s.hdr, inline, sheet });
   }
   setSheet(next) {
     const prev = this.S.sheet;
@@ -2212,8 +4252,9 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
     this.root?.toggleClass?.("has-sheet", !!next);
     this.root?.querySelector(".ds-fab")?.classList.toggle("is-hidden", !!next);
     if (!next) {
+      if (prev === "write" && this.composer?.isDictating?.()) void this.composer.stopRec(true);
       this.root?.querySelector(".ds-backdrop")?.classList.remove("is-open");
-      [".ds-write-sheet", ".ds-edit-sheet", ".ds-side", ".ds-filter-sheet"].forEach((sel) => {
+      [".ds-write-sheet", ".ds-edit-sheet", ".ds-side", ".ds-filter-sheet", ".ds-atlas-sheet"].forEach((sel) => {
         const el = this.q(sel);
         el?.classList.remove("is-open", "is-dragging", "is-input-focused");
         if (el) el.style.transform = "";
@@ -2221,7 +4262,13 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
       this.syncOverlayScope();
       return;
     }
-    if (next === "write") this.composer?.renderQuickTags();
+    if (next === "write") {
+      this.composer?.renderQuickTags();
+      void this.composer?.autoFetchWeatherIfEnabled?.();
+    }
+    if (next === "atlas") {
+      this.renderAtlas();
+    }
     if (next === "edit") {
       const s = this.S.editing ? this.section(this.S.editing) : null;
       const editHost = this.q(".ds-edit-composer");
@@ -2234,7 +4281,7 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
       }
       this.mountEditComposer(editHost, s, { sheet: true, inline: false });
     }
-    const sheetSel = next === "write" ? ".ds-write-sheet" : next === "edit" ? ".ds-edit-sheet" : next === "cal" ? ".ds-side" : ".ds-filter-sheet";
+    const sheetSel = next === "write" ? ".ds-write-sheet" : next === "edit" ? ".ds-edit-sheet" : next === "cal" ? ".ds-side" : next === "atlas" ? ".ds-atlas-sheet" : ".ds-filter-sheet";
     const sheetEl = this.q(sheetSel);
     const isFullWrite = next === "write" || next === "edit";
     const onShown = () => {
@@ -2345,6 +4392,7 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
           <button type="button" class="ds-calbtn ds-month-trigger" data-act="togglecal"><span class="ds-month-title"></span><span class="ds-month-sub"></span><span class="ds-month-chev" data-icon="chevron-down"></span></button>
           <div class="ds-head-actions">
             <div class="ds-search-slot"><div class="ds-searchbox"><button type="button" class="ds-searchbtn" data-act="togglesearch" aria-expanded="false"><span data-icon="search"></span><span class="ds-sr-only">\u641C\u7D22\u65E5\u8BB0</span></button><div class="ds-searchfield" aria-hidden="true"><label class="ds-search-label"><span class="ds-sr-only">\u641C\u7D22\u5185\u5BB9\u3001\u526F\u6807\u9898\u6216\u6807\u7B7E</span><input type="search" class="ds-q" placeholder="\u641C\u7D22\u65E5\u8BB0\u2026" enterkeyhint="search" disabled></label><button type="button" class="ds-searchclear" data-act="clearsearch" disabled hidden><span data-icon="x"></span><span class="ds-sr-only">\u6E05\u7A7A\u641C\u7D22</span></button></div></div></div>
+            <button type="button" class="ds-icon-btn ds-atlas-trigger" data-act="toggleatlas"><span data-icon="compass"></span><span class="ds-sr-only">\u5E74\u9274\u4E0E\u56DE\u987E</span></button>
             <button type="button" class="ds-icon-btn ds-filter-trigger ds-only-narrow" data-act="togglefilter"><span data-icon="sliders-horizontal"></span><span class="ds-sr-only">\u7B5B\u9009\u4E0E\u6807\u7B7E</span></button>
           </div>
         </div>
@@ -2355,6 +4403,7 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
             <div class="ds-box"><div class="ds-stats"></div><div class="ds-heat"></div></div>
             <div class="ds-box"><div class="ds-mcal"></div></div>
             <div class="ds-box ds-only-wide"><h5>\u7B5B\u9009</h5><div class="ds-chips ds-filterlist"></div></div>
+            <div class="ds-box ds-only-wide ds-moodbox" hidden><h5>\u5FC3\u60C5</h5><div class="ds-chips ds-moodlist"></div></div>
             <div class="ds-box ds-only-wide"><h5>\u6807\u7B7E</h5><div class="ds-taglist"></div></div>
           </div>
         </aside>
@@ -2378,7 +4427,12 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
       <section class="ds-sheet ds-filter-sheet" role="dialog" aria-modal="true" aria-label="\u7B5B\u9009\u4E0E\u6807\u7B7E">
         <div class="ds-sheet-handle"></div>
         <div class="ds-sheet-head"><span class="ds-sheet-title">\u7B5B\u9009\u4E0E\u6807\u7B7E</span><button type="button" class="ds-sheet-close" data-act="closesheet"><span data-icon="x"></span><span class="ds-sr-only">\u5173\u95ED</span></button></div>
-        <div class="ds-sheet-body"><div class="ds-sheet-sec"><h5>\u6309\u65F6\u95F4\u4E0E\u7C7B\u578B</h5><div class="ds-chips ds-mfilterlist"></div></div><div class="ds-sheet-sec"><h5>\u5E38\u7528\u6807\u7B7E</h5><div class="ds-taglist ds-mtaglist"></div></div></div>
+        <div class="ds-sheet-body"><div class="ds-sheet-sec"><h5>\u6309\u65F6\u95F4\u4E0E\u7C7B\u578B</h5><div class="ds-chips ds-mfilterlist"></div></div><div class="ds-sheet-sec ds-mmoodsec" hidden><h5>\u6309\u5FC3\u60C5</h5><div class="ds-chips ds-mmoodlist"></div></div><div class="ds-sheet-sec"><h5>\u5E38\u7528\u6807\u7B7E</h5><div class="ds-taglist ds-mtaglist"></div></div></div>
+      </section>
+      <section class="ds-sheet ds-atlas-sheet" role="dialog" aria-modal="true">
+        <div class="ds-sheet-handle"></div>
+        <div class="ds-sheet-head"><span class="ds-sheet-title">\u5E74\u9274\u4E0E\u56DE\u987E</span><button type="button" class="ds-sheet-close" data-act="closesheet"><span data-icon="x"></span><span class="ds-sr-only">\u5173\u95ED</span></button></div>
+        <div class="ds-sheet-body ds-atlas-body"></div>
       </section>
       <div class="ds-toast" hidden></div>
       <div class="ds-confirm" hidden></div>
@@ -2410,8 +4464,13 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
       },
       tagCounts: () => this.tagCounts(),
       dayStartHour: () => this.settings.dayStartHour,
+      asr: () => this.plugin?.asr,
+      asrLanguage: () => this.settings?.asrLanguage || "zh",
+      weatherService: () => this.plugin?.weather,
+      weatherConfig: () => ({ autoFetch: !!this.settings?.weatherAutoFetch, locationMode: this.settings?.weatherLocationMode || "city" }),
       previewFor: (st) => this.previewNew(st),
       close: () => {
+        if (this.composer?.isDictating?.()) void this.composer.stopRec(true);
         this.saveDraft();
         this.syncDraftIndicator();
         this.setSheet(null);
@@ -2419,11 +4478,12 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
       submit: async (st) => {
         const now = /* @__PURE__ */ new Date();
         const wasBuji = !!st.buji;
-        const r = await this.store.append(st.when || now, { sub: st.sub, body: st.body, tags: st.tags }, st.atts, wasBuji ? now : null);
+        const r = await this.store.append(st.when || now, { sub: st.sub, body: st.body, tags: st.tags, mood: st.mood, weather: st.weather }, st.atts, wasBuji ? now : null);
         this.clearDraft();
         this.S.date = null;
         this.S.filter = "";
         this.S.tag = null;
+        this.S.mood = null;
         this.S.q = "";
         this.root.querySelector(".ds-q").value = "";
         this.setSheet(null);
@@ -2608,7 +4668,7 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
   }
   /* ---------------- 数据 ---------------- */
   isSearchInteraction(target) {
-    return [".ds-main", ".ds-side", ".ds-calbtn", ".ds-filter-trigger", ".ds-filter-sheet", ".ds-write-sheet", ".ds-edit-sheet", ".ds-fab", ".ds-confirm", ".ds-toast"].some((selector) => this.root.querySelector(selector)?.contains(target)) || !!this.sheetModal?.containerEl?.contains(target) || !!this.searchModal?.contains(target) || !!this.lightbox?.el.contains(target);
+    return [".ds-main", ".ds-side", ".ds-calbtn", ".ds-atlas-trigger", ".ds-atlas-sheet", ".ds-filter-trigger", ".ds-filter-sheet", ".ds-write-sheet", ".ds-edit-sheet", ".ds-fab", ".ds-confirm", ".ds-toast"].some((selector) => this.root.querySelector(selector)?.contains(target)) || !!this.sheetModal?.containerEl?.contains(target) || !!this.searchModal?.contains(target) || !!this.lightbox?.el.contains(target);
   }
   toggleSearch(open, restoreFocus = true) {
     if (!open && this.S.editing) {
@@ -2909,6 +4969,13 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
     this.allSections().forEach((s) => (s.allTags || s.tags).forEach((t) => c[t] = (c[t] || 0) + 1));
     return Object.entries(c).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
   }
+  moodCounts() {
+    const c = {};
+    this.allSections().forEach((s) => {
+      if (s.mood) c[s.mood] = (c[s.mood] || 0) + 1;
+    });
+    return Object.entries(c).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  }
   filters() {
     const months = [...new Set(this.days().map((d) => d.date.slice(0, 7)))];
     const nowY = String((/* @__PURE__ */ new Date()).getFullYear());
@@ -2921,12 +4988,20 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
     ];
   }
   fdef(k2) {
-    return this.filters().find((f) => f.key === k2) || this.filters()[0];
+    const found = this.filters().find((f) => f.key === k2);
+    if (found) return found;
+    if (typeof k2 === "string" && /^m:\d{4}-\d{2}$/.test(k2)) {
+      const ym = k2.slice(2);
+      const nowY = String((/* @__PURE__ */ new Date()).getFullYear());
+      const label = ym.startsWith(nowY) ? `${+ym.slice(5)}\u6708` : `${ym.slice(0, 4)}\u5E74${+ym.slice(5)}\u6708`;
+      return { key: k2, label, fn: (s) => s.date.startsWith(ym) };
+    }
+    return this.filters()[0];
   }
   visibleDays() {
     const q = this.S.q.trim().toLowerCase(), pass = this.fdef(this.S.filter).fn;
     const nf = this.settings.newestFirst;
-    const ds = this.days().filter((d) => !this.S.date || d.date === this.S.date).map((d) => ({ ...d, sections: d.sections.filter((s) => pass(s) && (!this.S.tag || (s.allTags || s.tags).includes(this.S.tag)) && (!q || `${s.sub} ${s.text} ${(s.allTags || s.tags).map((t) => "#" + t).join(" ")}`.toLowerCase().includes(q))) })).filter((d) => d.sections.length);
+    const ds = this.days().filter((d) => !this.S.date || d.date === this.S.date).map((d) => ({ ...d, sections: d.sections.filter((s) => pass(s) && (!this.S.tag || (s.allTags || s.tags).includes(this.S.tag)) && (!this.S.mood || s.mood === this.S.mood) && (!q || `${s.sub} ${s.mood || ""} ${formatWeatherLabel(s.weather)} ${s.text} ${(s.allTags || s.tags).map((t) => "#" + t).join(" ")}`.toLowerCase().includes(q))) })).filter((d) => d.sections.length);
     for (const d of ds) if (nf) d.sections = [...d.sections].reverse();
     return nf ? ds : ds.reverse();
   }
@@ -2942,7 +5017,7 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
     const path = this.store.pathFor(date);
     const existing = this.store.texts.get(path) ?? null;
     const body = resolveInlineImages(st.body, st.atts, (a, i) => `${this.store.attFolder}/${a.kind === "img" ? "IMG" : "\u5F55\u97F3"}_\u2026${i ? "_" + i : ""}.${a.ext}`);
-    const entry = { ...entryTime(w, this.settings.dayStartHour, st.buji ? now : null), sub: st.sub, body, tags: st.tags };
+    const entry = { ...entryTime(w, this.settings.dayStartHour, st.buji ? now : null), sub: st.sub, body, tags: st.tags, mood: st.mood, weather: st.weather };
     return { path, created: existing == null, text: planAppend(existing, date, entry, this.settings.sourceValue, this.settings.dayStartHour, this.store.ownedFor(path)), mark: sectionLines(entry).join("\n") };
   }
   /* ---------------- 渲染 ---------------- */
@@ -2953,7 +5028,85 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
     this.renderHeat();
     this.renderMonth();
     this.renderStream();
+    if (this.S.sheet === "atlas") this.renderAtlas();
     this.composer?.renderQuickTags();
+  }
+  renderAtlas(forceShuffle = false) {
+    const body = this.q(".ds-atlas-body");
+    if (!body) return;
+    const days = this.days();
+    const all = this.allSections();
+    const todayLog = logicalDate(/* @__PURE__ */ new Date(), this.settings.dayStartHour);
+    const sum = buildAtlasSummary(days, todayLog, 18);
+    if (!all.length) {
+      body.innerHTML = '<div class="ds-empty">\u8FD8\u6CA1\u6709\u65E5\u8BB0\u8BB0\u5F55\uFF0C\u5199\u4E0B\u7B2C\u4E00\u7BC7\u540E\u8FD9\u91CC\u4F1A\u751F\u6210\u4F60\u7684\u5E74\u9274\u4E0E\u56DE\u987E\u3002</div>';
+      return;
+    }
+    let randSec = !forceShuffle && this.atlasRandomKey ? this.section(this.atlasRandomKey) : null;
+    if (!randSec) {
+      randSec = pickRandomEntry(all, this.atlasRandomKey);
+      this.atlasRandomKey = randSec ? `${randSec.path}#${randSec.idx}` : null;
+    }
+    const throwbacks = findThrowbackEntries(days, todayLog);
+    const excerptOf = (s) => {
+      const clean = sectionCopyText(s).replace(/\s+/g, " ").trim();
+      return clean.length > 110 ? clean.slice(0, 110) + "\u2026" : clean || "\uFF08\u65E0\u6B63\u6587\uFF09";
+    };
+    const heatCells = sum.heatmap.map((c) => `<button type="button" class="ds-ahc l${c.level}${c.isToday ? " is-today" : ""}${this.S.date === c.date ? " is-sel" : ""}" ${c.count ? `data-date="${c.date}"` : "disabled"} data-hdate="${c.date}" data-hcnt="${c.count}"></button>`).join("");
+    const throwbackHtml = throwbacks.length ? `<div class="ds-atlas-sec">
+      <div class="ds-atlas-sechd"><h5>\u90A3\u5E74\u4ECA\u65E5\u4E0E\u65F6\u95F4\u8282\u70B9</h5></div>
+      <div class="ds-tb-list">${throwbacks.map((tb) => `<button type="button" class="ds-tb-card" data-date="${tb.date}">
+        <div class="ds-tb-meta"><span class="ds-tb-badge">${esc(tb.label)}</span><span>${esc(tb.date)}${tb.section.mood ? ` \xB7 ${esc(tb.section.mood)}` : ""}</span></div>
+        <div class="ds-tb-text">${esc(excerptOf(tb.section))}</div>
+      </button>`).join("")}</div>
+    </div>` : "";
+    const randomHtml = randSec ? `<div class="ds-atlas-sec">
+      <div class="ds-atlas-sechd"><h5>\u968F\u673A\u6F2B\u6B65</h5><button type="button" class="ds-asr-btn" data-act="atlas-shuffle"><span data-icon="shuffle"></span><span>\u6362\u4E00\u7BC7</span></button></div>
+      <div class="ds-rand-card">
+        <div class="ds-tb-meta"><span>${esc(this.fmtDate(randSec.date))} \xB7 ${esc(randSec.date)}</span>${randSec.mood ? `<span class="ds-tb-badge">${esc(randSec.mood)}</span>` : ""}</div>
+        <div class="ds-tb-text">${esc(excerptOf(randSec))}</div>
+        <div class="ds-rand-foot"><button type="button" class="ds-asr-btn is-primary" data-date="${randSec.date}">\u53BB\u8FD9\u4E00\u5929</button></div>
+      </div>
+    </div>` : "";
+    const moodTotal = sum.moodCounts.reduce((acc, [, n]) => acc + n, 0) || 1;
+    const moodHtml = sum.moodCounts.length ? `<div class="ds-atlas-sec">
+      <div class="ds-atlas-sechd"><h5>\u5FC3\u60C5\u5149\u8C31</h5><span class="ds-atlas-sub">${sum.moodKindCount} \u79CD</span></div>
+      <div class="ds-spectrum">${sum.moodCounts.slice(0, 8).map(([m, n]) => {
+        const pct = Math.max(4, Math.round(n / moodTotal * 100));
+        return `<button type="button" class="ds-spec-row" data-moodchip="${esc(m)}"><span class="ds-spec-name">${esc(m)}</span><span class="ds-spec-track"><i style="width:${pct}%"></i></span><span class="ds-spec-val">${n}</span></button>`;
+      }).join("")}</div>
+    </div>` : "";
+    const tagHtml = sum.tagCounts.length ? `<div class="ds-atlas-sec">
+      <div class="ds-atlas-sechd"><h5>\u9AD8\u9891\u8BDD\u9898</h5><span class="ds-atlas-sub">${sum.tagCounts.length} \u4E2A</span></div>
+      <div class="ds-chips">${sum.tagCounts.slice(0, 14).map(([t, n]) => `<button type="button" class="ds-chip ds-tagchip${this.S.tag === t ? " is-on" : ""}" data-tagchip="${esc(t)}">#${esc(t)}<i>${n}</i></button>`).join("")}</div>
+    </div>` : "";
+    const ymHtml = sum.yearMonths.length ? `<div class="ds-atlas-sec">
+      <div class="ds-atlas-sechd"><h5>\u5E74\u6708\u76EE\u5F55</h5></div>
+      <div class="ds-ym-groups">${sum.yearMonths.map((g) => `<div class="ds-ym-group"><div class="ds-ym-year">${esc(g.year)} \u5E74</div><div class="ds-chips">${g.months.map((m) => `<button type="button" class="ds-chip${this.S.filter === "m:" + m.ym ? " is-on" : ""}" data-chip="m:${m.ym}">${m.month}\u6708<i>${m.count}</i></button>`).join("")}</div></div>`).join("")}</div>
+    </div>` : "";
+    body.innerHTML = `<div class="ds-atlas-kpis">
+        <div class="ds-kpi"><b>${sum.dayCount}</b><span>\u8BB0\u5F55\u5929\u6570</span></div>
+        <div class="ds-kpi"><b>${sum.entryCount}</b><span>\u65E5\u8BB0\u603B\u6570</span></div>
+        <div class="ds-kpi"><b>${sum.totalChars.toLocaleString()}</b><span>\u7D2F\u8BA1\u5B57\u6570</span></div>
+        <div class="ds-kpi"><b>${sum.moodKindCount}</b><span>\u5FC3\u60C5\u79CD\u7C7B</span></div>
+      </div>
+      <div class="ds-atlas-sec">
+        <div class="ds-atlas-sechd"><h5>\u8FD1 18 \u5468\u5199\u4F5C\u8109\u7EDC</h5><span class="ds-atlas-sub ds-aheat-hint">\u70B9\u6309\u6709\u8BB0\u5F55\u7684\u65E5\u671F\u76F4\u8FBE</span></div>
+        <div class="ds-aheat-grid" style="--ds-aheat-weeks:${sum.weeks}">${heatCells}</div>
+      </div>
+      ${throwbackHtml}
+      ${randomHtml}
+      ${moodHtml}
+      ${tagHtml}
+      ${ymHtml}`;
+    this.icons(body);
+    const hint = body.querySelector(".ds-aheat-hint");
+    body.querySelector(".ds-aheat-grid")?.addEventListener("pointerover", (ev) => {
+      const cell = ev.target?.closest?.(".ds-ahc");
+      if (!cell || !hint) return;
+      const cnt = Number(cell.dataset.hcnt || 0);
+      hint.textContent = cnt ? `${cell.dataset.hdate} \xB7 ${cnt} \u7BC7` : `${cell.dataset.hdate} \xB7 \u65E0\u8BB0\u5F55`;
+    });
   }
   fmtDate(d) {
     const dt = parseYmd(d);
@@ -2961,25 +5114,29 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
   }
   renderStats() {
     const all = this.allSections(), days = this.days();
-    const set = new Set(days.map((d) => d.date));
-    let streak = 0;
-    for (let d = parseYmd(days[0]?.date || "1970-01-01"); set.has(ymd(d)); d.setDate(d.getDate() - 1)) streak++;
+    const totalChars = all.reduce((sum, s) => sum + countDiaryChars(s.content || s.text), 0);
     const st = this.q(".ds-stats");
-    if (st) st.innerHTML = `<div class="ds-stats-summary"><span>\u5DF2\u5199\u4E0B <b>${days.length}</b> \u5929 \xB7 <b>${all.length}</b> \u7BC7</span><span>\u8FDE\u7EED <b>${streak}</b> \u5929</span></div>`;
+    if (st) st.innerHTML = `<div class="ds-stats-summary"><span>\u5DF2\u5199\u4E0B <b>${days.length}</b> \u5929 \xB7 <b>${all.length}</b> \u7BC7</span><span>\u5171 <b>${totalChars.toLocaleString()}</b> \u5B57</span></div>`;
   }
   renderChips() {
-    const all = this.allSections(), tc = this.tagCounts();
+    const all = this.allSections(), tc = this.tagCounts(), mc = this.moodCounts();
     const chip = (f) => `<button type="button" class="ds-chip${this.S.filter === f.key ? " is-on" : ""}" data-chip="${f.key}">${esc(f.label)}${f.key ? `<i>${all.filter(f.fn).length}</i>` : ""}</button>`;
+    const mchip = ([m, n]) => `<button type="button" class="ds-chip ds-moodchip${this.S.mood === m ? " is-on" : ""}" data-moodchip="${esc(m)}">${esc(m)}<i>${n}</i></button>`;
     const tchip = ([t, n]) => `<button type="button" class="ds-chip ds-tagchip${this.S.tag === t ? " is-on" : ""}" data-tagchip="${esc(t)}">#${esc(t)}<i>${n}</i></button>`;
     const filterHtml = this.filters().map(chip).join("");
+    const moodHtml = mc.map(mchip).join("");
     const tagHtml = tc.length ? tc.map(tchip).join("") : '<span class="ds-muted">\u8FD8\u6CA1\u6709\u6807\u7B7E\u3002\u5199\u65E5\u8BB0\u65F6\u70B9 # \u6DFB\u52A0\u3002</span>';
-    const fl = this.q(".ds-filterlist"), tl = this.q(".ds-taglist");
+    const fl = this.q(".ds-filterlist"), tl = this.q(".ds-taglist"), ml = this.q(".ds-moodlist"), mbox = this.q(".ds-moodbox");
     if (fl) fl.innerHTML = filterHtml;
     if (tl) tl.innerHTML = tagHtml;
-    const mfl = this.q(".ds-mfilterlist"), mtl = this.q(".ds-mtaglist");
+    if (ml) ml.innerHTML = moodHtml;
+    if (mbox) mbox.hidden = !mc.length;
+    const mfl = this.q(".ds-mfilterlist"), mtl = this.q(".ds-mtaglist"), mml = this.q(".ds-mmoodlist"), msec = this.q(".ds-mmoodsec");
     if (mfl) mfl.innerHTML = filterHtml;
     if (mtl) mtl.innerHTML = tagHtml;
-    this.root.querySelector(".ds-filter-trigger")?.classList.toggle("has-dot", !!(this.S.filter || this.S.tag || this.S.date));
+    if (mml) mml.innerHTML = moodHtml;
+    if (msec) msec.hidden = !mc.length;
+    this.root.querySelector(".ds-filter-trigger")?.classList.toggle("has-dot", !!(this.S.filter || this.S.tag || this.S.mood || this.S.date));
   }
   heatWeeks() {
     const heat = this.q(".ds-heat");
@@ -3092,7 +5249,10 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
   card(s, dayTags = []) {
     const key = `${s.path}#${s.idx}`;
     const long = s.text.length > 150 || s.hasImg && s.text.length > 75 || s.content.split("\n").length > 8;
-    const when = s.time ? `<span class="ds-t">${esc(sectionTimeLabel(s))}</span>${s.late && !s.buji ? '<span class="ds-late">\u51CC\u6668</span>' : ""}${s.buji ? '<span class="ds-buji-mark">\xB7 \u8865\u8BB0</span>' : ""}` : "";
+    const wText = formatWeatherLabel(s.weather);
+    const moodHtml = s.mood ? `<button type="button" class="ds-cmood${this.S.mood === s.mood ? " is-on" : ""}" data-moodchip="${esc(s.mood)}">${esc(s.mood)}</button>` : "";
+    const weatherHtml = wText ? `<span class="ds-cweather">${esc(wText)}</span>` : "";
+    const when = `${s.time ? `<span class="ds-t">${esc(sectionTimeLabel(s))}</span>${s.late && !s.buji ? '<span class="ds-late">\u51CC\u6668</span>' : ""}${s.buji ? '<span class="ds-buji-mark">\xB7 \u8865\u8BB0</span>' : ""}` : ""}${moodHtml}${weatherHtml}`;
     const subClean = s.buji ? s.sub.replace(/^\u8865\u8BB0\s*[·|｜:\uFF1A-]?\s*/, "") : s.sub;
     const sub = subClean ? `<h3 class="ds-sub">${highlight(`>${esc(subClean)}<`, this.S.q).slice(1, -1)}</h3>` : "";
     const ctx = { resolve: (l) => this.store.resolve(l, s.path) };
@@ -3162,6 +5322,7 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
     const parts = [];
     if (this.S.date) parts.push(this.fmtDate(this.S.date));
     if (this.S.filter) parts.push(this.fdef(this.S.filter).label);
+    if (this.S.mood) parts.push(`\u5FC3\u60C5\uFF1A${this.S.mood}`);
     if (this.S.tag) parts.push("#" + this.S.tag);
     if (this.S.q) parts.push("\u201C" + this.S.q + "\u201D");
     f.hidden = !parts.length;
@@ -3392,6 +5553,14 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
       this.setSheet(this.S.sheet === "filter" ? null : "filter");
       return;
     }
+    if (act === "toggleatlas") {
+      this.setSheet(this.S.sheet === "atlas" ? null : "atlas");
+      return;
+    }
+    if (act === "atlas-shuffle") {
+      this.renderAtlas(true);
+      return;
+    }
     if (t.dataset.bujiday) {
       this.composer?.setBackdate(t.dataset.bujiday);
       this.setSheet("write");
@@ -3495,6 +5664,7 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
       this.S.q = "";
       this.S.filter = "";
       this.S.tag = null;
+      this.S.mood = null;
       this.S.date = null;
       this.root.querySelector(".ds-q").value = "";
       this.renderAll();
@@ -3534,7 +5704,16 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
     if (t.dataset.chip !== void 0) {
       this.S.filter = t.dataset.chip;
       this.S.limit = 30;
-      if (this.S.sheet === "filter") this.setSheet(null);
+      if (this.S.sheet === "filter" || this.S.sheet === "atlas") this.setSheet(null);
+      this.renderAll();
+      this.toTop();
+      return;
+    }
+    if (t.dataset.moodchip !== void 0) {
+      const v = t.dataset.moodchip;
+      this.S.mood = this.S.mood === v ? null : v;
+      this.S.limit = 30;
+      if (this.S.sheet === "filter" || this.S.sheet === "atlas") this.setSheet(null);
       this.renderAll();
       this.toTop();
       return;
@@ -3543,7 +5722,7 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
       const v = t.dataset.tagchip ?? t.dataset.tag;
       this.S.tag = this.S.tag === v ? null : v;
       this.S.limit = 30;
-      if (this.S.sheet === "filter") this.setSheet(null);
+      if (this.S.sheet === "filter" || this.S.sheet === "atlas") this.setSheet(null);
       this.renderAll();
       this.toTop();
       return;
@@ -3551,7 +5730,7 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
     if (t.dataset.date) {
       this.S.date = this.S.date === t.dataset.date ? null : t.dataset.date;
       this.S.limit = 30;
-      if (this.S.sheet === "cal") this.setSheet(null);
+      if (this.S.sheet === "cal" || this.S.sheet === "atlas") this.setSheet(null);
       this.renderAll();
       this.toTop();
       return;
@@ -3833,7 +6012,10 @@ var DEFAULT_SETTINGS = {
   autoOpen: true,
   newestFirst: true,
   sourceValue: "memos",
-  palette: "auto"
+  palette: "auto",
+  asrLanguage: "zh",
+  weatherAutoFetch: false,
+  weatherLocationMode: "city"
 };
 
 // src/main.ts
@@ -3842,10 +6024,15 @@ var DiaryStreamPlugin = class extends import_obsidian5.Plugin {
     super(...arguments);
     __publicField(this, "data", { settings: { ...DEFAULT_SETTINGS }, recentDeletes: [], fmOwned: {} });
     __publicField(this, "store");
+    __publicField(this, "asr");
+    __publicField(this, "weather");
   }
   async onload() {
     const saved = await this.loadData();
     this.data = { settings: { ...DEFAULT_SETTINGS, ...saved?.settings || {} }, recentDeletes: saved?.recentDeletes || [], fmOwned: saved?.fmOwned || {} };
+    this.asr = new TinyASRManager();
+    this.weather = new WeatherService();
+    void this.asr.refreshState();
     this.store = new DiaryStore(this.app, () => this.data.settings, {
       get: (p) => this.data.fmOwned[p] || [],
       set: (p, t) => {
@@ -3860,6 +6047,11 @@ var DiaryStreamPlugin = class extends import_obsidian5.Plugin {
     });
     this.addCommand({ id: "open-diary-stream", name: "\u6253\u5F00\u65E5\u8BB0\u6D41", callback: () => {
       void this.activateView();
+    } });
+    this.addCommand({ id: "open-diary-stream-atlas", name: "\u6253\u5F00\u65E5\u8BB0\u6D41\u5E74\u9274\u4E0E\u56DE\u987E", callback: async () => {
+      await this.activateView();
+      const leaf = this.app.workspace.getLeavesOfType(VIEW_TYPE)[0];
+      leaf?.view?.setSheet?.("atlas");
     } });
     this.addSettingTab(new DiarySettingTab(this.app, this));
     this.registerEvent(this.app.vault.on("create", (f) => {
@@ -3881,6 +6073,7 @@ var DiaryStreamPlugin = class extends import_obsidian5.Plugin {
     });
   }
   onunload() {
+    this.asr?.dispose();
   }
   /** 打开（或切换到）日记流；已有就复用，没有就开在主区域，并设为当前标签页 */
   async activateView() {
@@ -3907,8 +6100,15 @@ var DiarySettingTab = class extends import_obsidian5.PluginSettingTab {
   constructor(app, plugin) {
     super(app, plugin);
     this.plugin = plugin;
+    __publicField(this, "asrUnsub", null);
+  }
+  hide() {
+    this.asrUnsub?.();
+    this.asrUnsub = null;
   }
   display() {
+    this.asrUnsub?.();
+    this.asrUnsub = null;
     const { containerEl } = this;
     containerEl.empty();
     const s = this.plugin.data.settings;
@@ -3952,6 +6152,61 @@ var DiarySettingTab = class extends import_obsidian5.PluginSettingTab {
       s.sourceValue = v.trim() || "memos";
       await save();
     }));
+    containerEl.createEl("h3", { text: "\u672C\u5730\u79BB\u7EBF\u8BED\u97F3\u8F6C\u6587\u5B57\uFF08TinyASR\uFF09" });
+    new import_obsidian5.Setting(containerEl).setName("\u8BC6\u522B\u8BED\u8A00").setDesc("\u5B8C\u5168\u5728\u672C\u673A\u79BB\u7EBF\u8FD0\u884C\uFF0C\u53EA\u8F93\u51FA\u6587\u5B57\uFF0C\u4E0D\u4FDD\u5B58\u5F55\u97F3\u6587\u4EF6\u3002").addDropdown((d) => {
+      for (const [key, label] of TINYASR_LANGUAGES) d.addOption(key, label);
+      d.setValue(s.asrLanguage || "zh").onChange(async (v) => {
+        s.asrLanguage = v === "zh-Hant" ? "zh-Hant" : "zh";
+        await save();
+      });
+    });
+    const asrHost = containerEl.createDiv({ cls: "ds-asr-setting-host" });
+    const renderAsrSetting = () => {
+      asrHost.empty();
+      const asr = this.plugin.asr;
+      const st = asr?.state || { status: "not_downloaded", totalBytes: 0, wasmName: "", progress: 0, stage: "", error: "", loaded: false };
+      let desc = "\u5C1A\u672A\u4E0B\u8F7D\uFF08\u7EA6 40 MB\uFF0C\u4EC5\u5B58\u672C\u673A IndexedDB \u7F13\u5B58\uFF0C\u4E0D\u5199\u5165\u7B14\u8BB0\u5E93\u4E5F\u4E0D\u89E6\u53D1\u540C\u6B65\uFF09\u3002";
+      if (st.status === "checking") desc = "\u6B63\u5728\u68C0\u67E5\u672C\u5730\u6A21\u578B\u7F13\u5B58\u2026";
+      else if (st.status === "downloading") desc = `${st.stage || "\u6B63\u5728\u4E0B\u8F7D\u2026"} (${Math.round((st.progress || 0) * 100)}%)`;
+      else if (st.status === "ready") desc = `\u5DF2\u5C31\u7EEA \xB7 \u7EA6 ${formatBytesMB(st.totalBytes)}\uFF08${st.wasmName || "tinyasr.wasm"}${st.loaded ? "\uFF0C\u5F15\u64CE\u5DF2\u52A0\u8F7D" : ""}\uFF09\u3002`;
+      else if (st.status === "error") desc = `\u4E0B\u8F7D\u5931\u8D25\uFF1A${st.error || "\u672A\u77E5\u9519\u8BEF"}`;
+      const row = new import_obsidian5.Setting(asrHost).setName("\u79BB\u7EBF\u8BED\u97F3\u6A21\u578B").setDesc(desc);
+      if (st.status === "downloading") {
+        row.addButton((b) => b.setButtonText("\u53D6\u6D88\u4E0B\u8F7D").onClick(() => asr?.cancelDownload()));
+      } else if (st.status === "ready") {
+        if (st.loaded) {
+          row.addButton((b) => b.setButtonText("\u91CA\u653E\u5185\u5B58").onClick(() => {
+            asr?.unloadEngine();
+            new import_obsidian5.Notice("\u5DF2\u91CA\u653E\u79BB\u7EBF\u8BED\u97F3\u5F15\u64CE\u5185\u5B58");
+          }));
+        }
+        row.addButton((b) => b.setButtonText("\u5220\u9664\u672C\u5730\u7F13\u5B58").setWarning().onClick(async () => {
+          await asr?.deleteModels();
+          new import_obsidian5.Notice("\u5DF2\u5220\u9664\u79BB\u7EBF\u8BED\u97F3\u6A21\u578B\u7F13\u5B58");
+        }));
+      } else {
+        row.addButton((b) => b.setButtonText("\u4E0B\u8F7D\u6A21\u578B\uFF08\u7EA6 40 MB\uFF09").setCta().onClick(() => {
+          void asr?.downloadModels();
+        }));
+      }
+    };
+    renderAsrSetting();
+    if (this.plugin.asr) {
+      this.asrUnsub = this.plugin.asr.subscribe(() => renderAsrSetting());
+      void this.plugin.asr.refreshState();
+    }
+    containerEl.createEl("h3", { text: "\u5730\u70B9\u4E0E\u5929\u6C14" });
+    new import_obsidian5.Setting(containerEl).setName("\u65B0\u5199\u65E5\u8BB0\u65F6\u81EA\u52A8\u83B7\u53D6\u5929\u6C14").setDesc("\u5F00\u542F\u540E\u4F1A\u5C06\u5B9A\u4F4D\u7CBE\u5EA6\u622A\u65AD\u5230\u7EA6 1 \u516C\u91CC\u67E5\u8BE2\u57CE\u5E02\u4E0E\u5929\u6C14\uFF0C\u65E5\u8BB0\u91CC\u53EA\u4FDD\u5B58\u6587\u5B57\u4E0D\u5B58\u5750\u6807\u3002\u8865\u8BB0\u4E0D\u4F1A\u81EA\u52A8\u5E26\u5165\u5F53\u5929\u5929\u6C14\u3002").addToggle((t) => t.setValue(!!s.weatherAutoFetch).onChange(async (v) => {
+      s.weatherAutoFetch = v;
+      await save();
+    }));
+    new import_obsidian5.Setting(containerEl).setName("\u5730\u70B9\u663E\u793A\u7C92\u5EA6").setDesc("\u81EA\u52A8\u5B9A\u4F4D\u6216\u641C\u7D22\u5730\u70B9\u65F6\u4F18\u5148\u4FDD\u7559\u7684\u5730\u540D\u5C42\u7EA7\u3002").addDropdown((d) => {
+      for (const [key, label] of WEATHER_LOCATION_MODES) d.addOption(key, label);
+      d.setValue(s.weatherLocationMode || "city").onChange(async (v) => {
+        s.weatherLocationMode = normalizeLocationMode(v);
+        await save();
+      });
+    });
     containerEl.createEl("h3", { text: "\u6700\u8FD1\u5220\u9664" });
     const list = this.plugin.data.recentDeletes;
     if (!list.length) containerEl.createEl("p", { text: "\u6CA1\u6709\u5220\u9664\u8BB0\u5F55\u3002", cls: "setting-item-description" });
