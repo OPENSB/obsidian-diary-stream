@@ -1947,6 +1947,643 @@ var WeatherService = class {
   }
 };
 
+// src/ai.ts
+var AI_VECTOR_DB_NAME = "diary-stream-vectors-v1";
+var AI_VECTOR_DB_STORE = "vectors";
+var DEFAULT_EMBEDDING_MODEL = "gemini-embedding-001";
+var DEFAULT_EMBEDDING_DIM = 768;
+var AI_MODELS = [
+  ["gemini-3.5-flash-lite", "Gemini 3.5 Flash Lite\uFF08\u6781\u901F\u4F4E\u4EF7\uFF0C\u95EE\u7B54\u63A8\u8350\uFF09"],
+  ["gemini-4-hydrogen", "Gemini 4 Hydrogen\uFF08\u4F4E\u5E7B\u89C9\uFF0C\u56DE\u987E\u63A8\u8350\uFF09"],
+  ["gemini-helium", "Gemini Helium\uFF08\u5E38\u9A7B\u5747\u8861\uFF09"],
+  ["gemini-3.8-flash", "Gemini 3.8 Flash"],
+  ["gemini-4-neon", "Gemini 4 Neon"],
+  ["gemini-4-carbon", "Gemini 4 Carbon"]
+];
+var AI_REVIEW_RANGES = [
+  ["7d", "\u8FD1 7 \u5929", 7],
+  ["30d", "\u8FD1 30 \u5929", 30],
+  ["90d", "\u8FD1 90 \u5929", 90],
+  ["180d", "\u8FD1\u534A\u5E74", 180],
+  ["all", "\u5168\u90E8\u5386\u53F2", 0]
+];
+function getAiModelPricing(model, dateYmd = "") {
+  const m = String(model || "").trim().replace(/^models\//i, "").toLowerCase();
+  if (m === "gemini-helium" || m === "gemini-4-helium" || m === "gemini-4-hydrogen") return { input: 1.5, cachedInput: 0.075, output: 7.5 };
+  if (m === "gemini-3.5-flash-lite") return { input: 0.3, cachedInput: 0.03, output: 2.5 };
+  if (m === "gemini-3.8-flash" || m === "gemini-3.6-flash") {
+    const today = dateYmd || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+    return today <= "2026-12-31" ? { input: 0.75, cachedInput: 0.075, output: 3.75 } : { input: 1.5, cachedInput: 0.15, output: 7.5 };
+  }
+  if (m === "gemini-4-neon") return { input: 3, cachedInput: 0.15, output: 15 };
+  if (m === "gemini-4-carbon" || m === "gemini-4-argon") return { input: 4, cachedInput: 0.2, output: 20 };
+  return null;
+}
+function extractGeminiUsage(payload, model, dateYmd = "") {
+  const meta = payload?.usageMetadata;
+  if (!meta || typeof meta !== "object") return null;
+  const promptTokens = Math.max(0, Math.round(Number(meta.promptTokenCount || 0)));
+  const cachedTokens = Math.max(0, Math.min(promptTokens, Math.round(Number(meta.cachedContentTokenCount || 0))));
+  const candTokens = Math.max(0, Math.round(Number(meta.candidatesTokenCount || 0)));
+  const thinkingTokens = Math.max(0, Math.round(Number(meta.thoughtsTokenCount || 0)));
+  const outputTokens = candTokens + thinkingTokens;
+  const totalTokens = Math.max(promptTokens + outputTokens, Math.round(Number(meta.totalTokenCount || 0)));
+  if (!promptTokens && !outputTokens && !totalTokens) return null;
+  const rates = getAiModelPricing(model, dateYmd);
+  const nonCached = Math.max(0, promptTokens - cachedTokens);
+  const usd = rates ? (nonCached * rates.input + cachedTokens * rates.cachedInput + outputTokens * rates.output) / 1e6 : 0;
+  return {
+    promptTokens,
+    outputTokens,
+    thinkingTokens,
+    cachedTokens,
+    totalTokens,
+    estimatedCostUsd: Math.round(usd * 1e6) / 1e6
+  };
+}
+function extractGeminiResponseText(payload) {
+  const parts = payload?.candidates?.[0]?.content?.parts;
+  if (!Array.isArray(parts)) return "";
+  return parts.filter((p) => p && !p.thought && typeof p.text === "string").map((p) => p.text).join("").trim();
+}
+function supportsGeminiThinking(model) {
+  const m = String(model || "").toLowerCase();
+  return m.includes("hydrogen") || m.includes("helium") || m.includes("neon") || m.includes("carbon") || m.includes("3.8-flash");
+}
+function l2Normalize(values) {
+  const len = values?.length || 0;
+  const out = new Float32Array(len);
+  let sumSq = 0;
+  for (let i = 0; i < len; i++) {
+    const v = Number(values[i]);
+    const clean = Number.isFinite(v) ? v : 0;
+    out[i] = clean;
+    sumSq += clean * clean;
+  }
+  const norm = Math.sqrt(sumSq);
+  if (norm > 1e-12) {
+    for (let i = 0; i < len; i++) out[i] /= norm;
+  }
+  return out;
+}
+function dotProduct(a, b) {
+  const len = Math.min(a?.length || 0, b?.length || 0);
+  let sum = 0;
+  for (let i = 0; i < len; i++) sum += a[i] * b[i];
+  return sum;
+}
+function hashEntryText(text) {
+  const s = String(text || "");
+  let h1 = 2166136261, h2 = 2166136261;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 16777619) >>> 0;
+    h2 = Math.imul(h2 ^ (c + i), 16777619) >>> 0;
+  }
+  return `${s.length.toString(36)}_${h1.toString(36)}_${h2.toString(36)}`;
+}
+function entryVectorKey(s) {
+  if (!s) return "";
+  return `${s.path || ""}::${s.hdr || ""}::${Number(s.occ) || 0}`;
+}
+function buildEntryEmbeddingText(s) {
+  const parts = [];
+  if (s.date) parts.push(`\u65E5\u671F\uFF1A${s.date}${s.time ? " " + s.time : ""}`);
+  if (s.mood) parts.push(`\u5FC3\u60C5\uFF1A${s.mood}`);
+  const wl = formatWeatherLabel(s.weather);
+  if (wl) parts.push(`\u5730\u70B9\u5929\u6C14\uFF1A${wl}`);
+  const sub = (s.sub || "").replace(/^\u8865\u8BB0\s*[·|｜:\uFF1A-]?\s*/, "").trim();
+  if (sub) parts.push(`\u6807\u9898\uFF1A${sub}`);
+  const tags = s.allTags || s.tags || [];
+  if (tags.length) parts.push(`\u6807\u7B7E\uFF1A${tags.map((t) => "#" + t).join(" ")}`);
+  const body = (s.text || s.content || "").replace(/\s+/g, " ").trim();
+  if (body) parts.push(body);
+  return parts.join("\n").slice(0, 5200);
+}
+function normalizeMatchText(s) {
+  return String(s || "").toLowerCase().replace(/[^\p{L}\p{N}\u4e00-\u9fff]+/gu, "");
+}
+function verifyQuoteGrounded(quote, entryText) {
+  const q = normalizeMatchText(quote);
+  const t = normalizeMatchText(entryText);
+  if (!q || !t) return false;
+  if (t.includes(q)) return true;
+  if (q.length <= 3) return false;
+  const qChars = Array.from(q), tChars = Array.from(t);
+  const qBi = /* @__PURE__ */ new Set(), tBi = /* @__PURE__ */ new Set();
+  for (let i = 0; i < qChars.length - 1; i++) qBi.add(qChars[i] + qChars[i + 1]);
+  for (let i = 0; i < tChars.length - 1; i++) tBi.add(tChars[i] + tChars[i + 1]);
+  if (!qBi.size) return false;
+  let matched = 0;
+  for (const bg of qBi) if (tBi.has(bg)) matched++;
+  return matched / qBi.size >= 0.58;
+}
+function fuseHybridHits(keywordMatches, semanticMatches, { limit = 40, minSim = 0.5, maxDrop = 0.14 } = {}) {
+  const K = 40;
+  const byKey = /* @__PURE__ */ new Map();
+  keywordMatches.forEach((item, rank) => {
+    const key = entryVectorKey(item);
+    byKey.set(key, {
+      key,
+      section: item,
+      score: 1 / (K + rank + 1),
+      matchType: "keyword",
+      semanticScore: null
+    });
+  });
+  let topSim = null;
+  for (const sm of semanticMatches) {
+    if (topSim === null || sm.similarity > topSim) topSim = sm.similarity;
+  }
+  const cutoff = topSim !== null ? Math.max(minSim, topSim - maxDrop) : minSim;
+  semanticMatches.forEach((sm, rank) => {
+    if (sm.similarity < cutoff) return;
+    const key = entryVectorKey(sm.section);
+    const prev = byKey.get(key);
+    const rrf = 1 / (K + rank + 1);
+    if (prev) {
+      prev.score += rrf + sm.similarity * 0.05;
+      prev.matchType = "both";
+      prev.semanticScore = sm.similarity;
+    } else {
+      byKey.set(key, {
+        key,
+        section: sm.section,
+        score: rrf + sm.similarity * 0.05,
+        matchType: "semantic",
+        semanticScore: sm.similarity
+      });
+    }
+  });
+  return [...byKey.values()].sort((a, b) => b.score - a.score).slice(0, limit);
+}
+function findSimilarOldEntries(targetSection, allSections, vectorMap, excludedMap = {}, { minDaysApart = 30, limit = 2, minSim = 0.55 } = {}) {
+  if (!targetSection || !vectorMap) return [];
+  const tKey = entryVectorKey(targetSection);
+  if (excludedMap[tKey]) return [];
+  const tRec = vectorMap.get(tKey);
+  if (!tRec?.vector?.length) return [];
+  const scorePool = (daysReq) => {
+    const hits = [];
+    for (const s of allSections || []) {
+      const k = entryVectorKey(s);
+      if (k === tKey || excludedMap[k]) continue;
+      if (s.date === targetSection.date) continue;
+      if (daysReq > 0 && Math.abs(daysBetweenYmd(s.date, targetSection.date)) < daysReq) continue;
+      const rec = vectorMap.get(k);
+      if (!rec?.vector?.length) continue;
+      const sim = dotProduct(tRec.vector, rec.vector);
+      if (sim >= minSim) hits.push({ section: s, similarity: sim });
+    }
+    return hits.sort((a, b) => b.similarity - a.similarity).slice(0, limit);
+  };
+  const oldHits = scorePool(minDaysApart);
+  return oldHits.length ? oldHits : scorePool(1);
+}
+function parseJsonLenient(text) {
+  const clean = String(text || "").trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
+  if (!clean) return null;
+  try { return JSON.parse(clean); } catch {}
+  const first = clean.indexOf("{"), last = clean.lastIndexOf("}");
+  if (first >= 0 && last > first) {
+    try { return JSON.parse(clean.slice(first, last + 1)); } catch {}
+  }
+  return null;
+}
+var VectorIndexStore = class {
+  constructor(idb = null) {
+    this.idb = idb;
+  }
+  getFactory() {
+    if (this.idb) return this.idb;
+    if (typeof indexedDB !== "undefined") return indexedDB;
+    return null;
+  }
+  open() {
+    const factory = this.getFactory();
+    if (!factory) return Promise.reject(new Error("\u5F53\u524D\u73AF\u5883\u4E0D\u652F\u6301 IndexedDB"));
+    return new Promise((resolve, reject) => {
+      const req = factory.open(AI_VECTOR_DB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(AI_VECTOR_DB_STORE)) db.createObjectStore(AI_VECTOR_DB_STORE, { keyPath: "key" });
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error || new Error("\u65E0\u6CD5\u6253\u5F00\u5411\u91CF\u7F13\u5B58"));
+    });
+  }
+  async getAllMap() {
+    const map = /* @__PURE__ */ new Map();
+    try {
+      const db = await this.open();
+      try {
+        const items = await new Promise((resolve, reject) => {
+          const tx = db.transaction(AI_VECTOR_DB_STORE, "readonly");
+          const req = tx.objectStore(AI_VECTOR_DB_STORE).getAll();
+          req.onsuccess = () => resolve(req.result || []);
+          req.onerror = () => reject(req.error);
+        });
+        for (const it of items) {
+          if (!it?.key || !it.vector) continue;
+          const vec = it.vector instanceof Float32Array ? it.vector : new Float32Array(it.vector);
+          map.set(it.key, { ...it, vector: vec });
+        }
+      } finally {
+        db.close();
+      }
+    } catch {}
+    return map;
+  }
+  async putMany(records) {
+    if (!records?.length) return;
+    const db = await this.open();
+    try {
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(AI_VECTOR_DB_STORE, "readwrite");
+        const st = tx.objectStore(AI_VECTOR_DB_STORE);
+        for (const r of records) st.put(r);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    } finally {
+      db.close();
+    }
+  }
+  async removeKey(key) {
+    if (!key) return;
+    try {
+      const db = await this.open();
+      try {
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction(AI_VECTOR_DB_STORE, "readwrite");
+          tx.objectStore(AI_VECTOR_DB_STORE).delete(key);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+        });
+      } finally {
+        db.close();
+      }
+    } catch {}
+  }
+  async clearAll() {
+    try {
+      const db = await this.open();
+      try {
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction(AI_VECTOR_DB_STORE, "readwrite");
+          tx.objectStore(AI_VECTOR_DB_STORE).clear();
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+        });
+      } finally {
+        db.close();
+      }
+    } catch {}
+  }
+};
+var GeminiDiaryService = class {
+  constructor(deps = {}) {
+    __publicField(this, "deps", {});
+    __publicField(this, "store");
+    __publicField(this, "cache", /* @__PURE__ */ new Map());
+    __publicField(this, "loaded", false);
+    __publicField(this, "indexing", false);
+    __publicField(this, "indexProgress", { done: 0, total: 0 });
+    __publicField(this, "indexAbort", null);
+    __publicField(this, "listeners", /* @__PURE__ */ new Set());
+    this.deps = deps;
+    this.store = deps.vectorStore || new VectorIndexStore(deps.indexedDB);
+  }
+  subscribe(fn) {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+  notify() {
+    for (const fn of this.listeners) {
+      try { fn(); } catch {}
+    }
+  }
+  async ensureCache() {
+    if (this.loaded) return this.cache;
+    this.cache = await this.store.getAllMap();
+    this.loaded = true;
+    return this.cache;
+  }
+  statsFor(sections, excludedMap = {}) {
+    let eligible = 0, indexed = 0, stale = 0, excluded = 0;
+    for (const s of sections || []) {
+      const k = entryVectorKey(s);
+      if (excludedMap[k]) {
+        excluded++;
+        continue;
+      }
+      const txt = buildEntryEmbeddingText(s);
+      if (!txt.trim()) continue;
+      eligible++;
+      const rec = this.cache.get(k);
+      if (rec && rec.model === DEFAULT_EMBEDDING_MODEL && rec.dim === DEFAULT_EMBEDDING_DIM) {
+        if (rec.contentHash === hashEntryText(txt)) indexed++;
+        else stale++;
+      }
+    }
+    return {
+      eligible,
+      indexed,
+      stale,
+      pending: Math.max(0, eligible - indexed),
+      excluded,
+      indexing: this.indexing,
+      progress: this.indexProgress
+    };
+  }
+  async postJson(url, body, apiKey, signal) {
+    const headers = { "Content-Type": "application/json", "x-goog-api-key": apiKey };
+    const payload = JSON.stringify(body);
+    if (this.deps.fetch) {
+      const res = await this.deps.fetch(url, { method: "POST", headers, body: payload, signal });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data?.error?.message || `HTTP ${res.status}`);
+      return data;
+    }
+    const reqUrlFn = this.deps.requestUrl || import_obsidian_asr?.requestUrl || null;
+    if (reqUrlFn && !signal?.aborted) {
+      const res = await reqUrlFn({ url, method: "POST", headers, body: payload, throw: false });
+      const data = res.json !== void 0 ? res.json : (() => { try { return JSON.parse(res.text || "{}"); } catch { return {}; } })();
+      if (res.status < 200 || res.status >= 300) throw new Error(data?.error?.message || `HTTP ${res.status}`);
+      return data;
+    }
+    if (typeof fetch === "function") {
+      const res = await fetch(url, { method: "POST", headers, body: payload, signal });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data?.error?.message || `HTTP ${res.status}`);
+      return data;
+    }
+    throw new Error("\u7F51\u7EDC\u8BF7\u6C42\u4E0D\u53EF\u7528");
+  }
+  baseUrlOf(cfg) {
+    return String(cfg?.baseUrl || "https://generativelanguage.googleapis.com").trim().replace(/\/+$/, "");
+  }
+  async embedBatch(items, cfg, signal) {
+    const apiKey = String(cfg?.apiKey || "").trim();
+    if (!apiKey) throw new Error("\u8BF7\u5148\u5728\u63D2\u4EF6\u8BBE\u7F6E\u4E2D\u586B\u5199 Gemini API Key");
+    const url = `${this.baseUrlOf(cfg)}/v1beta/models/${DEFAULT_EMBEDDING_MODEL}:batchEmbedContents`;
+    const requests = items.map((it) => ({
+      model: `models/${DEFAULT_EMBEDDING_MODEL}`,
+      content: { parts: [{ text: it.text }] },
+      taskType: it.taskType || "RETRIEVAL_DOCUMENT",
+      outputDimensionality: DEFAULT_EMBEDDING_DIM
+    }));
+    const data = await this.postJson(url, { requests }, apiKey, signal);
+    const list = data?.embeddings;
+    if (!Array.isArray(list) || list.length !== items.length) throw new Error("\u5411\u91CF\u63A5\u53E3\u8FD4\u56DE\u683C\u5F0F\u5F02\u5E38");
+    return list.map((e) => l2Normalize(e?.values || []));
+  }
+  async generateJson(prompt, cfg, { model, thinkingLevel = "LOW" } = {}) {
+    const apiKey = String(cfg?.apiKey || "").trim();
+    if (!apiKey) throw new Error("\u8BF7\u5148\u5728\u63D2\u4EF6\u8BBE\u7F6E\u4E2D\u586B\u5199 Gemini API Key");
+    const useModel = String(model || cfg?.qaModel || "gemini-3.5-flash-lite").trim();
+    const url = `${this.baseUrlOf(cfg)}/v1beta/models/${encodeURIComponent(useModel)}:generateContent`;
+    const generationConfig = { responseMimeType: "application/json", temperature: 0.2 };
+    if (supportsGeminiThinking(useModel) && thinkingLevel) {
+      generationConfig.thinkingConfig = { thinkingLevel };
+    }
+    const data = await this.postJson(url, {
+      contents: [{ role: "user", parts: [{ text: prompt }] }],
+      generationConfig
+    }, apiKey);
+    const text = extractGeminiResponseText(data);
+    const parsed = parseJsonLenient(text);
+    const usage = extractGeminiUsage(data, useModel);
+    return { parsed, rawText: text, modelUsed: useModel, usage };
+  }
+  async removeExcludedVector(key) {
+    this.cache.delete(key);
+    await this.store.removeKey(key);
+    this.notify();
+  }
+  async clearVectors() {
+    this.cancelIndexing();
+    this.cache.clear();
+    await this.store.clearAll();
+    this.notify();
+  }
+  cancelIndexing() {
+    this.indexAbort?.abort();
+  }
+  async syncVectors(sections, excludedMap, cfg) {
+    if (this.indexing) return;
+    await this.ensureCache();
+    const queue = [];
+    for (const s of sections || []) {
+      const key = entryVectorKey(s);
+      if (excludedMap[key]) {
+        if (this.cache.has(key)) await this.removeExcludedVector(key);
+        continue;
+      }
+      const text = buildEntryEmbeddingText(s);
+      if (!text.trim()) continue;
+      const contentHash = hashEntryText(text);
+      const prev = this.cache.get(key);
+      if (prev && prev.contentHash === contentHash && prev.model === DEFAULT_EMBEDDING_MODEL && prev.dim === DEFAULT_EMBEDDING_DIM) continue;
+      queue.push({ key, date: s.date, path: s.path, text, contentHash });
+    }
+    if (!queue.length) return { indexedNow: 0 };
+    const abort = new AbortController();
+    this.indexAbort = abort;
+    this.indexing = true;
+    this.indexProgress = { done: 0, total: queue.length };
+    this.notify();
+    let indexedNow = 0;
+    try {
+      for (let i = 0; i < queue.length; i += 20) {
+        if (abort.signal.aborted) break;
+        const batch = queue.slice(i, i + 20);
+        const vecs = await this.embedBatch(batch.map((b) => ({ text: b.text, taskType: "RETRIEVAL_DOCUMENT" })), cfg, abort.signal);
+        const toSave = [];
+        for (let j = 0; j < batch.length; j++) {
+          if (excludedMap[batch[j].key]) continue;
+          const rec = {
+            key: batch[j].key,
+            date: batch[j].date,
+            path: batch[j].path,
+            contentHash: batch[j].contentHash,
+            model: DEFAULT_EMBEDDING_MODEL,
+            dim: DEFAULT_EMBEDDING_DIM,
+            vector: vecs[j],
+            updatedAt: Date.now()
+          };
+          this.cache.set(rec.key, rec);
+          toSave.push(rec);
+          indexedNow++;
+        }
+        await this.store.putMany(toSave);
+        this.indexProgress = { done: Math.min(queue.length, i + batch.length), total: queue.length };
+        this.notify();
+      }
+      return { indexedNow };
+    } finally {
+      this.indexing = false;
+      this.indexAbort = null;
+      this.notify();
+    }
+  }
+  async hybridSearch(query, sections, excludedMap, cfg, opts = {}) {
+    const q = String(query || "").trim();
+    if (!q) return [];
+    await this.ensureCache();
+    const ql = q.toLowerCase();
+    const eligible = (sections || []).filter((s) => !excludedMap[entryVectorKey(s)]);
+    const kwHits = eligible.filter((s) => `${s.sub || ""} ${s.mood || ""} ${formatWeatherLabel(s.weather)} ${s.text || ""} ${(s.allTags || s.tags || []).map((t) => "#" + t).join(" ")}`.toLowerCase().includes(ql));
+    const semHits = [];
+    if (String(cfg?.apiKey || "").trim() && this.cache.size > 0) {
+      const [qVec] = await this.embedBatch([{ text: q, taskType: "RETRIEVAL_QUERY" }], cfg);
+      for (const s of eligible) {
+        const rec = this.cache.get(entryVectorKey(s));
+        if (!rec?.vector?.length) continue;
+        const sim = dotProduct(qVec, rec.vector);
+        semHits.push({ section: s, similarity: sim });
+      }
+      semHits.sort((a, b) => b.similarity - a.similarity);
+    }
+    return fuseHybridHits(kwHits, semHits, opts);
+  }
+  async askQuestion(question, sections, excludedMap, cfg) {
+    const q = String(question || "").trim();
+    if (!q) throw new Error("\u8BF7\u8F93\u5165\u8981\u63D0\u95EE\u7684\u5185\u5BB9");
+    const hits = await this.hybridSearch(q, sections, excludedMap, cfg, { limit: 30, minSim: 0.52, maxDrop: 0.12 });
+    if (!hits.length) {
+      return {
+        id: uid("qa"),
+        question: q,
+        answer: "\u5728\u5F53\u524D\u53EF\u68C0\u7D22\u7684\u65E5\u8BB0\u4E2D\u6CA1\u6709\u627E\u5230\u8DB3\u591F\u76F8\u5173\u7684\u8BB0\u5F55\u3002",
+        sufficient: false,
+        insufficiencyNote: "\u53EF\u5148\u5728\u4E0A\u65B9\u8865\u9F50\u5411\u91CF\u7D22\u5F15\uFF0C\u6216\u6362\u4E00\u4E2A\u63D0\u95EE\u65B9\u5F0F\u3002",
+        citations: [],
+        retrievedCount: 0,
+        modelUsed: cfg?.qaModel || "gemini-3.5-flash-lite",
+        usage: null,
+        createdAt: Date.now()
+      };
+    }
+    const ordered = [...hits].sort((a, b) => (a.section.date || "").localeCompare(b.section.date || "") || (a.section.time || "").localeCompare(b.section.time || ""));
+    const materials = [];
+    const entryById = /* @__PURE__ */ new Map();
+    let totalChars = 0;
+    for (let i = 0; i < ordered.length; i++) {
+      const s = ordered[i].section;
+      const eid = `E${i + 1}`;
+      const body = sectionCopyText(s).slice(0, 1600);
+      const block = `[${eid}] ${s.date}${s.time ? " " + s.time : ""}${s.mood ? " | \u5FC3\u60C5:" + s.mood : ""}\n${body}`;
+      if (totalChars + block.length > 24000 && materials.length >= 3) break;
+      totalChars += block.length;
+      materials.push(block);
+      entryById.set(eid, s);
+    }
+    const prompt = `\u4F60\u662F\u7528\u6237\u7684\u79C1\u4EBA\u65E5\u8BB0\u68C0\u7D22\u52A9\u624B\u3002\u8BF7\u4EC5\u6839\u636E\u4E0B\u65B9\u65E5\u8BB0\u539F\u6587\u56DE\u7B54\u95EE\u9898\uFF0C\u4E25\u7981\u7F16\u9020\u6216\u63E3\u6D4B\u3002\u5982\u679C\u65E5\u8BB0\u4E2D\u8BC1\u636E\u4E0D\u8DB3\uFF0C\u8BF7\u5C06 sufficient \u8BBE\u4E3A false \u5E76\u8BF4\u660E\u7F3A\u5C11\u4EC0\u4E48\u3002
+\u8BF7\u8FD4\u56DE\u4E25\u683C JSON\uFF1A{"answer":"\u7B80\u660E\u56DE\u7B54","sufficient":true,"insufficiencyNote":"","citations":[{"id":"E1","quote":"\u539F\u6587\u4E2D\u9010\u5B57\u6458\u5F55\u7684\u5173\u952E\u53E5"}]}
+\u7528\u6237\u95EE\u9898\uFF1A${q}
+\u65E5\u8BB0\u539F\u6587\uFF1A
+${materials.join("\n\n---\n\n")}`;
+    const res = await this.generateJson(prompt, cfg, { model: cfg?.qaModel || "gemini-3.5-flash-lite", thinkingLevel: "LOW" });
+    const obj = res.parsed || {};
+    const grounded = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const c of Array.isArray(obj.citations) ? obj.citations : []) {
+      const s = entryById.get(String(c?.id || "").trim());
+      const quote = String(c?.quote || "").trim();
+      if (!s || !quote) continue;
+      if (!verifyQuoteGrounded(quote, sectionCopyText(s))) continue;
+      const dedup = `${s.path}#${s.idx}|${quote.slice(0, 24)}`;
+      if (seen.has(dedup)) continue;
+      seen.add(dedup);
+      grounded.push({ date: s.date, time: s.time || "", path: s.path, idx: s.idx, quote: quote.slice(0, 140) });
+    }
+    const sufficient = !!obj.sufficient && grounded.length > 0;
+    return {
+      id: uid("qa"),
+      question: q,
+      answer: String(obj.answer || res.rawText || "\u672A\u80FD\u751F\u6210\u6709\u6548\u56DE\u7B54").trim(),
+      sufficient,
+      insufficiencyNote: sufficient ? "" : String(obj.insufficiencyNote || "\u672A\u5728\u539F\u6587\u4E2D\u6838\u9A8C\u5230\u8DB3\u591F\u76F4\u63A5\u4F9D\u636E\uFF0C\u8BF7\u8C28\u614E\u53C2\u8003\u3002").trim(),
+      citations: grounded,
+      retrievedCount: entryById.size,
+      modelUsed: res.modelUsed,
+      usage: res.usage,
+      createdAt: Date.now()
+    };
+  }
+  async generateCrossReview({ rangeKey = "30d", focusTopic = "" }, sections, excludedMap, todayYmd, cfg) {
+    const def = AI_REVIEW_RANGES.find(([k]) => k === rangeKey) || AI_REVIEW_RANGES[1];
+    const startDate = def[2] > 0 ? shiftYmd(todayYmd, -(def[2] - 1)) : "";
+    let pool = (sections || []).filter((s) => !excludedMap[entryVectorKey(s)] && (!startDate || s.date >= startDate));
+    if (!pool.length) throw new Error(`\u300C${def[1]}\u300D\u8303\u56F4\u5185\u6CA1\u6709\u53EF\u53C2\u4E0E AI \u56DE\u987E\u7684\u65E5\u8BB0`);
+    const topic = String(focusTopic || "").trim();
+    if (topic) {
+      const hits = await this.hybridSearch(topic, pool, excludedMap, cfg, { limit: 50, minSim: 0.48, maxDrop: 0.16 });
+      if (hits.length) pool = hits.map((h) => h.section);
+    }
+    pool = [...pool].sort((a, b) => (a.date || "").localeCompare(b.date || "") || (a.time || "").localeCompare(b.time || ""));
+    const materials = [];
+    const entryById = /* @__PURE__ */ new Map();
+    const maxChars = 75000;
+    let usedChars = 0;
+    const step = pool.length > 80 ? Math.ceil(pool.length / 80) : 1;
+    const sampled = step > 1 ? pool.filter((_, idx) => idx === 0 || idx === pool.length - 1 || idx % step === 0) : pool;
+    for (let i = 0; i < sampled.length; i++) {
+      const s = sampled[i];
+      const eid = `E${i + 1}`;
+      const body = sectionCopyText(s).slice(0, 1400);
+      const block = `[${eid}] ${s.date}${s.time ? " " + s.time : ""}${s.mood ? " | \u5FC3\u60C5:" + s.mood : ""}\n${body}`;
+      if (usedChars + block.length > maxChars && materials.length >= 4) break;
+      usedChars += block.length;
+      materials.push(block);
+      entryById.set(eid, s);
+    }
+    const prompt = `\u4F60\u662F\u514B\u5236\u3001\u5BA2\u89C2\u7684\u4E2A\u4EBA\u65E5\u8BB0\u56DE\u987E\u7F16\u8F91\u3002\u4E0D\u505A\u5FC3\u7406\u8BCA\u65AD\u4E0E\u8BC4\u5206\uFF0C\u4EC5\u6839\u636E\u539F\u6587\u68B3\u7406\u8109\u7EDC\uFF0C\u6CA1\u6709\u8BC1\u636E\u7684\u680F\u76EE\u8FD4\u56DE\u7A7A\u6570\u7EC4\u3002
+\u65F6\u95F4\u8303\u56F4\uFF1A${def[1]}${topic ? `\uFF1B\u805A\u7126\u4E3B\u9898\uFF1A${topic}` : ""}
+\u8BF7\u8FD4\u56DE\u4E25\u683C JSON\uFF1A{"headline":"\u4E00\u53E5\u8BDD\u6982\u62EC","recurringThemes":[{"title":"\u4E3B\u9898","summary":"\u8109\u7EDC\u6982\u62EC","citations":[{"id":"E1","quote":"\u539F\u6587\u53E5"}]}],"recurringPeople":[{"name":"\u4EBA\u7269","summary":"\u4E92\u52A8\u4E0E\u53D8\u5316","citations":[{"id":"E1","quote":"\u539F\u6587\u53E5"}]}],"plansAndDecisions":[{"title":"\u8BA1\u5212\u6216\u51B3\u5B9A","evolution":"\u540E\u7EED\u6F14\u53D8","citations":[{"id":"E1","quote":"\u539F\u6587\u53E5"}]}],"worriesAndEnergizers":[{"kind":"worry|energizer","title":"\u6D88\u8017\u6216\u677E\u5F1B\u6765\u6E90","summary":"\u8BF4\u660E","citations":[{"id":"E1","quote":"\u539F\u6587\u53E5"}]}],"gentleReflection":"\u4E00\u6BB5\u6E29\u548C\u7684\u7ED3\u8BED"}
+\u65E5\u8BB0\u539F\u6587\uFF1A
+${materials.join("\n\n---\n\n")}`;
+    const res = await this.generateJson(prompt, cfg, { model: cfg?.reviewModel || "gemini-4-hydrogen", thinkingLevel: "LOW" });
+    const raw = res.parsed || {};
+    const groundCits = (arr) => {
+      const out = [];
+      for (const c of Array.isArray(arr) ? arr : []) {
+        const s = entryById.get(String(c?.id || "").trim());
+        const quote = String(c?.quote || "").trim();
+        if (!s || !quote || !verifyQuoteGrounded(quote, sectionCopyText(s))) continue;
+        out.push({ date: s.date, time: s.time || "", path: s.path, idx: s.idx, quote: quote.slice(0, 120) });
+      }
+      return out;
+    };
+    const cleanItems = (arr, extraKey = "summary") => (Array.isArray(arr) ? arr : []).map((it) => ({
+      title: String(it?.title || it?.name || "").trim(),
+      kind: it?.kind === "energizer" ? "energizer" : "worry",
+      summary: String(it?.[extraKey] || it?.summary || it?.evolution || "").trim(),
+      citations: groundCits(it?.citations)
+    })).filter((it) => it.title);
+    return {
+      id: uid("rev"),
+      rangeKey: def[0],
+      rangeLabel: def[1],
+      focusTopic: topic,
+      entryCount: pool.length,
+      sampledCount: entryById.size,
+      content: {
+        headline: String(raw.headline || `${def[1]}\u65E5\u8BB0\u56DE\u987E`).trim(),
+        recurringThemes: cleanItems(raw.recurringThemes, "summary"),
+        recurringPeople: cleanItems(raw.recurringPeople, "summary"),
+        plansAndDecisions: cleanItems(raw.plansAndDecisions, "evolution"),
+        worriesAndEnergizers: cleanItems(raw.worriesAndEnergizers, "summary"),
+        gentleReflection: String(raw.gentleReflection || "").trim()
+      },
+      modelUsed: res.modelUsed,
+      usage: res.usage,
+      createdAt: Date.now()
+    };
+  }
+};
+
 // src/composer.ts
 var import_obsidian = require("obsidian");
 var VOICE_TYPES = [["audio/mp4", "m4a"], ["audio/webm;codecs=opus", "webm"], ["audio/webm", "webm"], ["audio/ogg;codecs=opus", "ogg"]];
@@ -3410,9 +4047,10 @@ var Composer = class {
 // src/lightbox.ts
 var import_obsidian2 = require("obsidian");
 var Lightbox = class {
-  constructor(parent, openOriginal, onToggle = null) {
+  constructor(parent, openOriginal, onToggle = null, photoActions = null) {
     this.openOriginal = openOriginal;
     this.onToggle = onToggle;
+    this.photoActions = photoActions;
     __publicField(this, "el");
     __publicField(this, "img");
     __publicField(this, "items", []);
@@ -3447,7 +4085,8 @@ var Lightbox = class {
         <button type="button" class="ds-lb-btn" data-lb="orig" aria-label="\u6253\u5F00\u539F\u56FE\u6587\u4EF6" title="\u6253\u5F00\u539F\u56FE\u6587\u4EF6" data-icon="external-link"></button>
         <button type="button" class="ds-lb-btn" data-lb="close" aria-label="\u5173\u95ED" title="\u5173\u95ED\uFF08Esc\uFF09" data-icon="x"></button></div>
       <button type="button" class="ds-lb-btn ds-lb-nav ds-lb-prev" data-lb="prev" aria-label="\u4E0A\u4E00\u5F20" data-icon="chevron-left"></button>
-      <button type="button" class="ds-lb-btn ds-lb-nav ds-lb-next" data-lb="next" aria-label="\u4E0B\u4E00\u5F20" data-icon="chevron-right"></button>`;
+      <button type="button" class="ds-lb-btn ds-lb-nav ds-lb-next" data-lb="next" aria-label="\u4E0B\u4E00\u5F20" data-icon="chevron-right"></button>
+      <div class="ds-lb-foot" hidden></div>`;
     this.el.querySelectorAll("[data-icon]").forEach((b) => (0, import_obsidian2.setIcon)(b, b.dataset.icon));
     this.img = this.el.querySelector(".ds-lb-img");
     parent.appendChild(this.el);
@@ -3456,13 +4095,23 @@ var Lightbox = class {
       if (b) {
         e.stopPropagation();
         const a = b.dataset.lb;
+        const it = this.items[this.i];
         if (a === "close") this.close();
         if (a === "prev") this.go(-1);
         if (a === "next") this.go(1);
         if (a === "orig") {
-          const it = this.items[this.i];
           this.close();
           if (it) this.openOriginal(it.path);
+        }
+        if (a === "feat" && it && this.photoActions?.toggleFeatured) {
+          void Promise.resolve(this.photoActions.toggleFeatured(it)).then(() => this.renderFoot());
+        }
+        if (a === "cover" && it && this.photoActions?.toggleDayCover) {
+          void Promise.resolve(this.photoActions.toggleDayCover(it)).then(() => this.renderFoot());
+        }
+        if (a === "godate" && it?.date && this.photoActions?.goToDate) {
+          this.close();
+          this.photoActions.goToDate(it.date);
         }
         return;
       }
@@ -3519,6 +4168,20 @@ var Lightbox = class {
     this.img.src = this.items[this.i].url;
     this.img.alt = this.items[this.i].path.split("/").pop() || "";
     this.el.querySelector(".ds-lb-count").textContent = this.items.length > 1 ? `${this.i + 1} / ${this.items.length}` : "";
+    this.renderFoot();
+  }
+  renderFoot() {
+    const foot = this.el.querySelector(".ds-lb-foot");
+    if (!foot) return;
+    const it = this.items[this.i];
+    if (!it?.path || !this.photoActions) {
+      foot.hidden = true;
+      foot.innerHTML = "";
+      return;
+    }
+    const st = this.photoActions.getState?.(it) || { featured: false, isDayCover: false };
+    foot.hidden = false;
+    foot.innerHTML = `<button type="button" class="ds-lb-pill${st.featured ? " is-on" : ""}" data-lb="feat">${st.featured ? "\u2605 \u5DF2\u7CBE\u9009" : "\u2606 \u7CBE\u9009"}</button>${it.date ? `<button type="button" class="ds-lb-pill${st.isDayCover ? " is-on" : ""}" data-lb="cover">${st.isDayCover ? "\u5DF2\u662F\u5F53\u65E5\u5C01\u9762" : "\u8BBE\u4E3A\u5F53\u65E5\u5C01\u9762"}</button><button type="button" class="ds-lb-pill" data-lb="godate">${esc(it.date)}</button>` : ""}`;
   }
   zoom(s) {
     this.scale = Math.max(1, Math.min(5, s));
@@ -3699,6 +4362,342 @@ function pickRandomEntry(sections, excludeKey = null, rng = Math.random) {
   const idx = Math.floor(Math.max(0, Math.min(0.999999, rng())) * active.length);
   return active[idx] || active[0];
 }
+function uid(prefix = "id") {
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+}
+function shiftYmd(ymdStr, deltaDays) {
+  const dt = parseYmd(ymdStr);
+  dt.setDate(dt.getDate() + deltaDays);
+  return ymd(dt);
+}
+function daysBetweenYmd(fromYmd, toYmd) {
+  const a = parseYmd(fromYmd).getTime();
+  const b = parseYmd(toYmd).getTime();
+  return Math.round((b - a) / 864e5);
+}
+function collectGalleryPhotos(days, resolveFn, featuredMap = {}, dayCoversMap = {}) {
+  const out = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const d of Array.isArray(days) ? days : []) {
+    for (const s of d.sections || []) {
+      const sectionKey = `${s.path}#${s.idx}`;
+      for (const emb of s.embeds || []) {
+        if (!IMG_EXT.test(emb)) continue;
+        const r = resolveFn?.(emb, s.path);
+        if (!r?.path || seen.has(r.path)) continue;
+        seen.add(r.path);
+        out.push({
+          path: r.path,
+          url: r.url || "",
+          date: d.date,
+          time: s.time || "",
+          sub: s.sub || "",
+          mood: s.mood || "",
+          sectionKey,
+          featured: !!featuredMap[r.path],
+          isDayCover: dayCoversMap[d.date] === r.path
+        });
+      }
+    }
+  }
+  return out;
+}
+var TRACK_STATUSES = [
+  ["active", "\u8FDB\u884C\u4E2D"],
+  ["paused", "\u5DF2\u6682\u505C"],
+  ["done", "\u5DF2\u7ED3\u675F"]
+];
+function makeTrackLink(s) {
+  if (!s) return null;
+  return {
+    date: s.date || "",
+    path: s.path || "",
+    hdr: s.hdr || "",
+    occ: Number(s.occ) || 0,
+    snippet: sectionCopyText(s).replace(/\s+/g, " ").trim().slice(0, 88),
+    linkedAt: Date.now()
+  };
+}
+function sameTrackLink(a, b) {
+  return !!a && !!b && a.path === b.path && (a.hdr || "") === (b.hdr || "") && (Number(a.occ) || 0) === (Number(b.occ) || 0);
+}
+function createTrackObj({ title, nextStep = "", reviewDate = "", initialSection = null } = {}) {
+  const cleanTitle = String(title || "").trim().slice(0, 60);
+  if (!cleanTitle) return null;
+  const now = Date.now();
+  const link = initialSection ? makeTrackLink(initialSection) : null;
+  return {
+    id: uid("trk"),
+    title: cleanTitle,
+    nextStep: String(nextStep || "").trim().slice(0, 120),
+    status: "active",
+    reviewDate: /^\d{4}-\d{2}-\d{2}$/.test(String(reviewDate || "").trim()) ? String(reviewDate).trim() : "",
+    createdAt: now,
+    updatedAt: now,
+    links: link ? [link] : []
+  };
+}
+function resolveTrackLink(link, daysMap) {
+  if (!link || !daysMap) return null;
+  const day = daysMap.get(link.path);
+  if (!day?.sections?.length) return null;
+  return day.sections.find((s) => (s.hdr || "") === (link.hdr || "") && (Number(s.occ) || 0) === (Number(link.occ) || 0))
+    || day.sections.find((s) => (s.hdr || "") === (link.hdr || ""))
+    || null;
+}
+function isTrackDueReview(track, todayYmd) {
+  return !!track && track.status === "active" && !!track.reviewDate && /^\d{4}-\d{2}-\d{2}$/.test(track.reviewDate) && track.reviewDate <= todayYmd;
+}
+function createCapsuleObj({ title = "", body = "", mood = "", weather = null, tags = [], unlockDate = "", createdDate = "", sourceKey = "" } = {}) {
+  const cleanBody = String(body || "").trim();
+  const cleanTitle = String(title || "").trim().slice(0, 60);
+  if (!cleanBody && !cleanTitle) return null;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(unlockDate || "").trim())) return null;
+  return {
+    id: uid("cap"),
+    title: cleanTitle || "\u7ED9\u672A\u6765\u7684\u4E00\u5C01\u4FE1",
+    body: cleanBody,
+    mood: normalizeMood(mood),
+    weather: normalizeWeather(weather),
+    tags: dedupe((Array.isArray(tags) ? tags : []).map(normTag).filter(okTag)),
+    createdAt: Date.now(),
+    createdDate: /^\d{4}-\d{2}-\d{2}$/.test(createdDate) ? createdDate : ymd(/* @__PURE__ */ new Date()),
+    unlockDate: String(unlockDate).trim(),
+    openedAt: null,
+    replyDate: "",
+    replyKey: "",
+    sourceKey: String(sourceKey || "")
+  };
+}
+function capsuleState(cap, todayYmd) {
+  if (!cap) return { status: "sealed", daysLeft: 0 };
+  if (cap.openedAt) return { status: "opened", daysLeft: 0 };
+  const daysLeft = daysBetweenYmd(todayYmd, cap.unlockDate);
+  if (daysLeft <= 0) return { status: "due", daysLeft: 0 };
+  return { status: "sealed", daysLeft };
+}
+function countHubReminders(tracks, capsules, todayYmd) {
+  const dueCapsules = (Array.isArray(capsules) ? capsules : []).filter((c) => capsuleState(c, todayYmd).status === "due").length;
+  const dueTracks = (Array.isArray(tracks) ? tracks : []).filter((t) => isTrackDueReview(t, todayYmd)).length;
+  return { dueCapsules, dueTracks, total: dueCapsules + dueTracks };
+}
+var SHARE_THEMES = {
+  paper: { label: "\u7D20\u7EB8", bg: "#F4F2EC", card: "#FFFFFF", ink: "#1C1B18", muted: "#68645C", faint: "#9D988E", accent: "#C85A32", line: "#EAE6DD", chipBg: "#F3EFE7" },
+  warm: { label: "\u6696\u7B3A", bg: "#EFE6D8", card: "#FCF8F0", ink: "#2A2017", muted: "#756554", faint: "#A59481", accent: "#B5582E", line: "#E6DAC8", chipBg: "#F3E9D9" },
+  night: { label: "\u66AE\u591C", bg: "#121316", card: "#1C1E23", ink: "#ECEAE4", muted: "#A3A098", faint: "#6E6C66", accent: "#E07A5F", line: "#2B2E36", chipBg: "#252830" }
+};
+function wrapCanvasText(measureWidth, text, maxWidth) {
+  const out = [];
+  const paragraphs = String(text || "").replace(/\r\n|\r/g, "\n").split("\n");
+  for (const para of paragraphs) {
+    if (!para.trim()) {
+      out.push("");
+      continue;
+    }
+    let line = "";
+    for (const ch of Array.from(para)) {
+      const next = line + ch;
+      if (line && measureWidth(next) > maxWidth) {
+        out.push(line);
+        line = ch === " " ? "" : ch;
+      } else {
+        line = next;
+      }
+    }
+    if (line) out.push(line);
+  }
+  return out;
+}
+function loadCanvasImage(url) {
+  return new Promise((resolve) => {
+    if (!url || typeof Image === "undefined") {
+      resolve(null);
+      return;
+    }
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.onload = () => resolve(img);
+    img.onerror = () => resolve(null);
+    img.src = url;
+  });
+}
+async function renderShareCardToCanvas(canvas, { date, sections, resolveImg }, opts = {}) {
+  const theme = SHARE_THEMES[opts.theme] || SHARE_THEMES.paper;
+  const showPhotos = opts.showPhotos !== false;
+  const showMeta = opts.showMeta !== false;
+  const showTags = opts.showTags !== false;
+  const showDateFooter = opts.showDateFooter !== false;
+  const W = 780;
+  const outerPad = 36;
+  const cardPadX = 42;
+  const cardPadY = 44;
+  const contentW = W - outerPad * 2 - cardPadX * 2;
+  const dpr = 2;
+  const ctx = canvas.getContext("2d");
+  const fontSans = '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif';
+  const fontMono = '"SF Mono", ui-monospace, Menlo, Consolas, monospace';
+  const measure = (font) => (t) => {
+    ctx.font = font;
+    return ctx.measureText(t).width;
+  };
+  const bodyFont = `400 22px ${fontSans}`;
+  const subFont = `600 26px ${fontSans}`;
+  const metaFont = `500 17px ${fontSans}`;
+  const tagFont = `500 16px ${fontSans}`;
+  const prepared = [];
+  for (const s of sections || []) {
+    const cleanSub = s.buji ? (s.sub || "").replace(/^\u8865\u8BB0\s*[·|｜:\uFF1A-]?\s*/, "").trim() : (s.sub || "").trim();
+    const cleanBody = (s.content || "").replace(EMBED_RE, "").replace(/\n{3,}/g, "\n\n").trim();
+    const subLines = cleanSub ? wrapCanvasText(measure(subFont), cleanSub, contentW) : [];
+    const bodyLines = cleanBody ? wrapCanvasText(measure(bodyFont), cleanBody, contentW) : [];
+    const imgs = [];
+    if (showPhotos) {
+      for (const emb of (s.embeds || []).filter((e) => IMG_EXT.test(e)).slice(0, 4)) {
+        const resolved = resolveImg?.(emb, s.path);
+        const loaded = resolved?.url ? await loadCanvasImage(resolved.url) : null;
+        if (loaded && loaded.naturalWidth > 0 && loaded.naturalHeight > 0) imgs.push(loaded);
+      }
+    }
+    const metaParts = [];
+    if (s.time) metaParts.push(sectionTimeLabel(s));
+    if (showMeta && s.mood) metaParts.push(s.mood);
+    const wl = showMeta ? formatWeatherLabel(s.weather) : "";
+    if (wl) metaParts.push(wl);
+    const tags = showTags ? (s.allTags || s.tags || []).slice(0, 8) : [];
+    prepared.push({ s, subLines, bodyLines, imgs, metaLine: metaParts.join("  \xB7  "), tags });
+  }
+  const dt = parseYmd(date);
+  const headDate = `${dt.getFullYear()}\u5E74${dt.getMonth() + 1}\u6708${dt.getDate()}\u65E5`;
+  const headWd = `\u661F\u671F${"\u65E5\u4E00\u4E8C\u4E09\u56DB\u4E94\u516D"[dt.getDay()]}`;
+  let y = outerPad + cardPadY + 62;
+  for (let i = 0; i < prepared.length; i++) {
+    const p = prepared[i];
+    if (i > 0) y += 34;
+    if (p.metaLine) y += 30;
+    if (p.subLines.length) y += p.subLines.length * 36 + 10;
+    for (const ln of p.bodyLines) y += ln === "" ? 16 : 36;
+    if (p.imgs.length) {
+      y += 14;
+      for (const im of p.imgs) {
+        const ratio = Math.min(1.25, Math.max(0.42, im.naturalHeight / im.naturalWidth));
+        y += Math.round(contentW * ratio) + 14;
+      }
+    }
+    if (p.tags.length) y += 38;
+  }
+  if (showDateFooter) y += 54;
+  const totalH = Math.max(360, Math.min(8200, y + cardPadY + outerPad));
+  canvas.width = W * dpr;
+  canvas.height = totalH * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = theme.bg;
+  ctx.fillRect(0, 0, W, totalH);
+  const r = 24, cx = outerPad, cy = outerPad, cw = W - outerPad * 2, ch = totalH - outerPad * 2;
+  ctx.beginPath();
+  ctx.roundRect(cx, cy, cw, ch, r);
+  ctx.fillStyle = theme.card;
+  ctx.fill();
+  ctx.strokeStyle = theme.line;
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  let curY = cy + cardPadY;
+  ctx.fillStyle = theme.ink;
+  ctx.font = `700 30px ${fontSans}`;
+  ctx.fillText(headDate, cx + cardPadX, curY + 26);
+  ctx.fillStyle = theme.faint;
+  ctx.font = `500 18px ${fontSans}`;
+  ctx.fillText(headWd, cx + cardPadX + ctx.measureText(headDate).width + 14, curY + 25);
+  curY += 46;
+  ctx.strokeStyle = theme.line;
+  ctx.beginPath();
+  ctx.moveTo(cx + cardPadX, curY);
+  ctx.lineTo(cx + cw - cardPadX, curY);
+  ctx.stroke();
+  curY += 24;
+  for (let i = 0; i < prepared.length; i++) {
+    const p = prepared[i];
+    if (i > 0) {
+      curY += 12;
+      ctx.strokeStyle = theme.line;
+      ctx.beginPath();
+      ctx.moveTo(cx + cardPadX, curY);
+      ctx.lineTo(cx + cw - cardPadX, curY);
+      ctx.stroke();
+      curY += 22;
+    }
+    if (p.metaLine) {
+      ctx.fillStyle = theme.faint;
+      ctx.font = metaFont;
+      ctx.fillText(p.metaLine, cx + cardPadX, curY + 16);
+      curY += 30;
+    }
+    if (p.subLines.length) {
+      ctx.fillStyle = theme.ink;
+      ctx.font = subFont;
+      for (const ln of p.subLines) {
+        ctx.fillText(ln, cx + cardPadX, curY + 24);
+        curY += 36;
+      }
+      curY += 10;
+    }
+    ctx.fillStyle = theme.ink;
+    ctx.font = bodyFont;
+    for (const ln of p.bodyLines) {
+      if (ln === "") {
+        curY += 16;
+      } else {
+        ctx.fillText(ln, cx + cardPadX, curY + 22);
+        curY += 36;
+      }
+    }
+    if (p.imgs.length) {
+      curY += 14;
+      for (const im of p.imgs) {
+        const ratio = Math.min(1.25, Math.max(0.42, im.naturalHeight / im.naturalWidth));
+        const ih = Math.round(contentW * ratio);
+        ctx.save();
+        ctx.beginPath();
+        ctx.roundRect(cx + cardPadX, curY, contentW, ih, 14);
+        ctx.clip();
+        const scale = Math.max(contentW / im.naturalWidth, ih / im.naturalHeight);
+        const dw = im.naturalWidth * scale, dh = im.naturalHeight * scale;
+        ctx.drawImage(im, cx + cardPadX + (contentW - dw) / 2, curY + (ih - dh) / 2, dw, dh);
+        ctx.restore();
+        curY += ih + 14;
+      }
+    }
+    if (p.tags.length) {
+      curY += 8;
+      ctx.font = tagFont;
+      let tx = cx + cardPadX;
+      for (const t of p.tags) {
+        const label = "#" + t;
+        const tw = ctx.measureText(label).width + 18;
+        if (tx + tw > cx + cw - cardPadX) break;
+        ctx.fillStyle = theme.chipBg;
+        ctx.beginPath();
+        ctx.roundRect(tx, curY, tw, 28, 999);
+        ctx.fill();
+        ctx.fillStyle = theme.muted;
+        ctx.fillText(label, tx + 9, curY + 19);
+        tx += tw + 8;
+      }
+      curY += 34;
+    }
+  }
+  if (showDateFooter) {
+    curY = cy + ch - cardPadY + 6;
+    ctx.strokeStyle = theme.line;
+    ctx.beginPath();
+    ctx.moveTo(cx + cardPadX, curY - 26);
+    ctx.lineTo(cx + cw - cardPadX, curY - 26);
+    ctx.stroke();
+    ctx.fillStyle = theme.faint;
+    ctx.font = `500 14px ${fontMono}`;
+    ctx.fillText(`DIARY STREAM \xB7 ${date}`, cx + cardPadX, curY);
+  }
+  return { width: W, height: totalH };
+}
 var CLAMP_PX = 166;
 var VIEW_TYPE = "diary-stream-view";
 var BaseModal = import_obsidian3.Modal || null;
@@ -3727,6 +4726,7 @@ var DiarySheetModal = BaseModal ? class extends BaseModal {
     if (this.view.root?.classList.contains("is-compact")) containerEl.classList.add("is-compact");
     const pal = this.view.settings?.palette || "auto";
     containerEl.classList.add("ds-pal-" + pal);
+    if (this.view.settings?.readingSerif) containerEl.classList.add("ds-serif");
     modalEl.classList.add("ds-sheet-modal");
     contentEl.classList.add("ds-sheet-modal-content");
     const hideNativeChrome = () => {
@@ -3834,6 +4834,33 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
     __publicField(this, "lastBlocksH", 0);
     __publicField(this, "pendingCaretAlign", null);
     __publicField(this, "atlasRandomKey", null);
+    __publicField(this, "hubTab", "atlas");
+    __publicField(this, "galleryOnlyFeatured", false);
+    __publicField(this, "activeTrackId", null);
+    __publicField(this, "trackStatusFilter", "active");
+    __publicField(this, "trackNewOpen", false);
+    __publicField(this, "trackLinkOpen", false);
+    __publicField(this, "trackLinkQuery", "");
+    __publicField(this, "trackDeleteConfirmId", null);
+    __publicField(this, "capsuleNewOpen", false);
+    __publicField(this, "capsuleEarlyConfirmId", null);
+    __publicField(this, "capsuleDeleteConfirmId", null);
+    __publicField(this, "pendingTrackId", null);
+    __publicField(this, "pendingCapsuleId", null);
+    __publicField(this, "pendingLinkEntryKey", null);
+    __publicField(this, "shareState", null);
+    __publicField(this, "readerKey", null);
+    __publicField(this, "readerEchoOpen", false);
+    __publicField(this, "semanticMode", false);
+    __publicField(this, "semanticBusy", false);
+    __publicField(this, "semanticQuery", "");
+    __publicField(this, "semanticHitKeys", null);
+    __publicField(this, "aiQaBusy", false);
+    __publicField(this, "aiQaInput", "");
+    __publicField(this, "aiReviewBusy", false);
+    __publicField(this, "aiReviewRange", "30d");
+    __publicField(this, "aiReviewTopic", "");
+    __publicField(this, "aiUnsub", null);
     __publicField(this, "onSearchOutside", (e) => {
       if (!this.S.searchOpen || this.searchModal?.open || this.S.editing || this.S.confirm || this.isSearchInteraction(e.target)) return;
       const win = this.root.ownerDocument.defaultView;
@@ -3878,10 +4905,17 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
   applyPalette() {
     if (!this.root) return;
     const pal = this.settings.palette || "auto";
+    const serif = !!this.settings.readingSerif;
+    const rSize = Math.max(13, Math.min(20, Number(this.settings.readingFontSize) || 15));
+    const rLh = Math.max(1.4, Math.min(2.2, Number(this.settings.readingLineHeight) || 1.8));
     for (const host of [this.root, this.sheetModal?.containerEl]) {
       if (!host?.classList) continue;
       for (const [key] of PALETTES) host.classList.remove("ds-pal-" + key);
       host.classList.add("ds-pal-" + pal);
+      if (serif) host.classList.add("ds-serif");
+      else host.classList.remove("ds-serif");
+      host.style?.setProperty("--ds-read-size", `${rSize}px`);
+      host.style?.setProperty("--ds-read-lh", String(rLh));
     }
   }
   readKeyboardMetrics(doc, win) {
@@ -4254,7 +5288,7 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
     if (!next) {
       if (prev === "write" && this.composer?.isDictating?.()) void this.composer.stopRec(true);
       this.root?.querySelector(".ds-backdrop")?.classList.remove("is-open");
-      [".ds-write-sheet", ".ds-edit-sheet", ".ds-side", ".ds-filter-sheet", ".ds-atlas-sheet"].forEach((sel) => {
+      [".ds-write-sheet", ".ds-edit-sheet", ".ds-side", ".ds-filter-sheet", ".ds-atlas-sheet", ".ds-share-sheet", ".ds-reader-sheet"].forEach((sel) => {
         const el = this.q(sel);
         el?.classList.remove("is-open", "is-dragging", "is-input-focused");
         if (el) el.style.transform = "";
@@ -4264,10 +5298,17 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
     }
     if (next === "write") {
       this.composer?.renderQuickTags();
+      this.renderWriteContextBanner();
       void this.composer?.autoFetchWeatherIfEnabled?.();
     }
     if (next === "atlas") {
-      this.renderAtlas();
+      this.renderHub();
+    }
+    if (next === "share") {
+      void this.renderShareSheet();
+    }
+    if (next === "reader") {
+      this.renderReaderSheet();
     }
     if (next === "edit") {
       const s = this.S.editing ? this.section(this.S.editing) : null;
@@ -4281,7 +5322,7 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
       }
       this.mountEditComposer(editHost, s, { sheet: true, inline: false });
     }
-    const sheetSel = next === "write" ? ".ds-write-sheet" : next === "edit" ? ".ds-edit-sheet" : next === "cal" ? ".ds-side" : next === "atlas" ? ".ds-atlas-sheet" : ".ds-filter-sheet";
+    const sheetSel = next === "write" ? ".ds-write-sheet" : next === "edit" ? ".ds-edit-sheet" : next === "cal" ? ".ds-side" : next === "atlas" ? ".ds-atlas-sheet" : next === "share" ? ".ds-share-sheet" : next === "reader" ? ".ds-reader-sheet" : ".ds-filter-sheet";
     const sheetEl = this.q(sheetSel);
     const isFullWrite = next === "write" || next === "edit";
     const onShown = () => {
@@ -4418,6 +5459,7 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
       <div class="ds-backdrop" data-act="closesheet"></div>
       <section class="ds-sheet ds-write-sheet" role="dialog" aria-modal="true" aria-label="\u5199\u65E5\u8BB0">
         <div class="ds-sheet-handle"></div>
+        <div class="ds-write-ctx" hidden></div>
         <div class="ds-composer"></div>
       </section>
       <section class="ds-sheet ds-edit-sheet" role="dialog" aria-modal="true">
@@ -4431,8 +5473,19 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
       </section>
       <section class="ds-sheet ds-atlas-sheet" role="dialog" aria-modal="true">
         <div class="ds-sheet-handle"></div>
-        <div class="ds-sheet-head"><span class="ds-sheet-title">\u5E74\u9274\u4E0E\u56DE\u987E</span><button type="button" class="ds-sheet-close" data-act="closesheet"><span data-icon="x"></span><span class="ds-sr-only">\u5173\u95ED</span></button></div>
+        <div class="ds-sheet-head"><span class="ds-sheet-title">\u65F6\u5149\u6863\u6848</span><button type="button" class="ds-sheet-close" data-act="closesheet"><span data-icon="x"></span><span class="ds-sr-only">\u5173\u95ED</span></button></div>
+        <div class="ds-hub-tabs"></div>
         <div class="ds-sheet-body ds-atlas-body"></div>
+      </section>
+      <section class="ds-sheet ds-share-sheet" role="dialog" aria-modal="true">
+        <div class="ds-sheet-handle"></div>
+        <div class="ds-sheet-head"><span class="ds-sheet-title">\u751F\u6210\u5206\u4EAB\u957F\u56FE</span><button type="button" class="ds-sheet-close" data-act="closesheet"><span data-icon="x"></span><span class="ds-sr-only">\u5173\u95ED</span></button></div>
+        <div class="ds-sheet-body ds-share-body"></div>
+      </section>
+      <section class="ds-sheet ds-reader-sheet" role="dialog" aria-modal="true">
+        <div class="ds-sheet-handle"></div>
+        <div class="ds-reader-head"></div>
+        <div class="ds-sheet-body ds-reader-body"></div>
       </section>
       <div class="ds-toast" hidden></div>
       <div class="ds-confirm" hidden></div>
@@ -4456,7 +5509,42 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
     this.lightbox = new Lightbox(this.containerEl, (path) => {
       const f = this.store.fileAt(path);
       if (f) void this.app.workspace.getLeaf("tab").openFile(f);
-    }, () => this.syncOverlayScope());
+    }, () => this.syncOverlayScope(), {
+      getState: (it) => ({
+        featured: !!this.plugin?.data?.featuredPhotos?.[it.path],
+        isDayCover: !!(it.date && this.plugin?.data?.dayCovers?.[it.date] === it.path)
+      }),
+      toggleFeatured: async (it) => {
+        if (!it?.path || !this.plugin?.data) return;
+        const map = this.plugin.data.featuredPhotos || (this.plugin.data.featuredPhotos = {});
+        if (map[it.path]) delete map[it.path];
+        else map[it.path] = true;
+        await this.plugin.saveAll();
+        if (this.S.sheet === "atlas" && this.hubTab === "gallery") this.renderGalleryTab();
+        this.toast(map[it.path] ? "\u5DF2\u52A0\u5165\u7CBE\u9009\u7167\u7247" : "\u5DF2\u53D6\u6D88\u7CBE\u9009");
+      },
+      toggleDayCover: async (it) => {
+        if (!it?.path || !it?.date || !this.plugin?.data) return;
+        const map = this.plugin.data.dayCovers || (this.plugin.data.dayCovers = {});
+        if (map[it.date] === it.path) {
+          delete map[it.date];
+          this.toast("\u5DF2\u53D6\u6D88\u5F53\u65E5\u5C01\u9762");
+        } else {
+          map[it.date] = it.path;
+          this.toast(`\u5DF2\u8BBE\u4E3A ${it.date} \u5F53\u65E5\u5C01\u9762`);
+        }
+        await this.plugin.saveAll();
+        this.renderStream();
+        if (this.S.sheet === "atlas" && this.hubTab === "gallery") this.renderGalleryTab();
+      },
+      goToDate: (date) => {
+        this.S.date = date;
+        this.S.limit = 30;
+        if (this.S.sheet) this.setSheet(null);
+        this.renderAll();
+        this.toTop();
+      }
+    });
     this.composer = new Composer(this.root.querySelector(".ds-composer"), {
       onChange: () => {
         this.syncDraftIndicator();
@@ -4479,6 +5567,34 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
         const now = /* @__PURE__ */ new Date();
         const wasBuji = !!st.buji;
         const r = await this.store.append(st.when || now, { sub: st.sub, body: st.body, tags: st.tags, mood: st.mood, weather: st.weather }, st.atts, wasBuji ? now : null);
+        const dayObj = this.store.days.get(r.path);
+        const newSec = dayObj?.sections?.[dayObj.sections.length - 1] || null;
+        if (this.pendingTrackId && newSec && this.plugin?.data?.tracks) {
+          const tr = this.plugin.data.tracks.find((x) => x.id === this.pendingTrackId);
+          if (tr) {
+            const lk = makeTrackLink(newSec);
+            if (lk && !(tr.links || []).some((x) => sameTrackLink(x, lk))) {
+              tr.links = tr.links || [];
+              tr.links.push(lk);
+              tr.updatedAt = Date.now();
+              await this.plugin.saveAll();
+            }
+          }
+          this.pendingTrackId = null;
+        }
+        if (this.pendingCapsuleId && this.plugin?.data?.capsules) {
+          const cap = this.plugin.data.capsules.find((x) => x.id === this.pendingCapsuleId);
+          if (cap) {
+            cap.replyDate = r.date;
+            cap.replyKey = newSec ? `${newSec.path}#${newSec.idx}` : "";
+            await this.plugin.saveAll();
+          }
+          this.pendingCapsuleId = null;
+        }
+        this.renderWriteContextBanner();
+        if (newSec && this.settings.autoEmbedNewEntries && this.settings.geminiApiKey && this.plugin?.ai) {
+          void this.plugin.ai.syncVectors([newSec], this.plugin.data.aiExcluded || {}, this.aiConfig()).catch(() => {});
+        }
         this.clearDraft();
         this.S.date = null;
         this.S.filter = "";
@@ -4655,6 +5771,8 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
     this.toTopBtn?.remove();
     this.lightbox?.destroy();
     this.off?.();
+    this.aiUnsub?.();
+    this.aiUnsub = null;
     this.ro?.disconnect();
     this.composer?.destroy();
     this.editComposer?.destroy();
@@ -4668,7 +5786,7 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
   }
   /* ---------------- 数据 ---------------- */
   isSearchInteraction(target) {
-    return [".ds-main", ".ds-side", ".ds-calbtn", ".ds-atlas-trigger", ".ds-atlas-sheet", ".ds-filter-trigger", ".ds-filter-sheet", ".ds-write-sheet", ".ds-edit-sheet", ".ds-fab", ".ds-confirm", ".ds-toast"].some((selector) => this.root.querySelector(selector)?.contains(target)) || !!this.sheetModal?.containerEl?.contains(target) || !!this.searchModal?.contains(target) || !!this.lightbox?.el.contains(target);
+    return [".ds-main", ".ds-side", ".ds-calbtn", ".ds-atlas-trigger", ".ds-atlas-sheet", ".ds-share-sheet", ".ds-reader-sheet", ".ds-filter-trigger", ".ds-filter-sheet", ".ds-write-sheet", ".ds-edit-sheet", ".ds-fab", ".ds-confirm", ".ds-toast"].some((selector) => this.root.querySelector(selector)?.contains(target)) || !!this.sheetModal?.containerEl?.contains(target) || !!this.searchModal?.contains(target) || !!this.lightbox?.el.contains(target);
   }
   toggleSearch(open, restoreFocus = true) {
     if (!open && this.S.editing) {
@@ -4998,10 +6116,42 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
     }
     return this.filters()[0];
   }
+  aiConfig() {
+    return {
+      apiKey: this.settings?.geminiApiKey || "",
+      baseUrl: this.settings?.geminiBaseUrl || "https://generativelanguage.googleapis.com",
+      qaModel: this.settings?.qaModel || "gemini-3.5-flash-lite",
+      reviewModel: this.settings?.reviewModel || "gemini-4-hydrogen"
+    };
+  }
+  async runSemanticSearch() {
+    const q = this.S.q.trim();
+    if (!q || !this.semanticMode || !this.plugin?.ai) {
+      this.semanticHitKeys = null;
+      this.semanticQuery = "";
+      this.renderStream();
+      return;
+    }
+    this.semanticBusy = true;
+    this.semanticQuery = q;
+    this.renderStream();
+    try {
+      const hits = await this.plugin.ai.hybridSearch(q, this.allSections(), this.plugin.data.aiExcluded || {}, this.aiConfig(), { limit: 40 });
+      if (this.S.q.trim() !== q) return;
+      this.semanticHitKeys = new Map(hits.map((h) => [h.key, h]));
+    } catch (err) {
+      this.semanticHitKeys = null;
+      this.toast(`\u8BED\u4E49\u641C\u7D22\u5931\u8D25\uFF1A${err?.message || err}`);
+    } finally {
+      this.semanticBusy = false;
+      this.renderStream();
+    }
+  }
   visibleDays() {
     const q = this.S.q.trim().toLowerCase(), pass = this.fdef(this.S.filter).fn;
     const nf = this.settings.newestFirst;
-    const ds = this.days().filter((d) => !this.S.date || d.date === this.S.date).map((d) => ({ ...d, sections: d.sections.filter((s) => pass(s) && (!this.S.tag || (s.allTags || s.tags).includes(this.S.tag)) && (!this.S.mood || s.mood === this.S.mood) && (!q || `${s.sub} ${s.mood || ""} ${formatWeatherLabel(s.weather)} ${s.text} ${(s.allTags || s.tags).map((t) => "#" + t).join(" ")}`.toLowerCase().includes(q))) })).filter((d) => d.sections.length);
+    const useSem = this.semanticMode && q && this.semanticQuery.toLowerCase() === q && this.semanticHitKeys;
+    const ds = this.days().filter((d) => !this.S.date || d.date === this.S.date).map((d) => ({ ...d, sections: d.sections.filter((s) => pass(s) && (!this.S.tag || (s.allTags || s.tags).includes(this.S.tag)) && (!this.S.mood || s.mood === this.S.mood) && (!q || (useSem ? this.semanticHitKeys.has(entryVectorKey(s)) : `${s.sub} ${s.mood || ""} ${formatWeatherLabel(s.weather)} ${s.text} ${(s.allTags || s.tags).map((t) => "#" + t).join(" ")}`.toLowerCase().includes(q)))) })).filter((d) => d.sections.length);
     for (const d of ds) if (nf) d.sections = [...d.sections].reverse();
     return nf ? ds : ds.reverse();
   }
@@ -5028,8 +6178,515 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
     this.renderHeat();
     this.renderMonth();
     this.renderStream();
-    if (this.S.sheet === "atlas") this.renderAtlas();
+    this.syncHubReminderDot();
+    if (this.S.sheet === "atlas") this.renderHub();
     this.composer?.renderQuickTags();
+  }
+  openHub(tab = "atlas") {
+    this.hubTab = tab;
+    if (this.S.sheet === "atlas") this.renderHub();
+    else this.setSheet("atlas");
+  }
+  syncHubReminderDot() {
+    const todayLog = logicalDate(/* @__PURE__ */ new Date(), this.settings.dayStartHour);
+    const rem = countHubReminders(this.plugin?.data?.tracks, this.plugin?.data?.capsules, todayLog);
+    this.root?.querySelector(".ds-atlas-trigger")?.classList.toggle("has-dot", rem.total > 0);
+  }
+  renderHub(forceShuffle = false) {
+    const tabsEl = this.q(".ds-hub-tabs");
+    const todayLog = logicalDate(/* @__PURE__ */ new Date(), this.settings.dayStartHour);
+    const rem = countHubReminders(this.plugin?.data?.tracks, this.plugin?.data?.capsules, todayLog);
+    if (tabsEl) {
+      const defs = [
+        ["atlas", "\u5E74\u9274", 0],
+        ["gallery", "\u753B\u67B6", 0],
+        ["tracks", "\u7EBF\u7D22", rem.dueTracks],
+        ["capsules", "\u80F6\u56CA", rem.dueCapsules],
+        ["ai", "AI", 0]
+      ];
+      tabsEl.innerHTML = defs.map(([id, label, badge]) => `<button type="button" class="ds-hub-tab${this.hubTab === id ? " is-on" : ""}" data-hubtab="${id}">${esc(label)}${badge > 0 ? `<span class="ds-hub-badge">${badge}</span>` : ""}</button>`).join("");
+    }
+    if (this.hubTab === "gallery") this.renderGalleryTab();
+    else if (this.hubTab === "tracks") this.renderTracksTab();
+    else if (this.hubTab === "capsules") this.renderCapsulesTab();
+    else if (this.hubTab === "ai") this.renderAiTab();
+    else this.renderAtlas(forceShuffle);
+  }
+  renderAiTab() {
+    const body = this.q(".ds-atlas-body");
+    if (!body) return;
+    if (!this.aiUnsub && this.plugin?.ai) {
+      this.aiUnsub = this.plugin.ai.subscribe(() => {
+        if (this.S.sheet === "atlas" && this.hubTab === "ai") this.renderAiTab();
+      });
+    }
+    const ai = this.plugin?.ai;
+    const cfg = this.aiConfig();
+    const hasKey = !!cfg.apiKey.trim();
+    const stats = ai ? ai.statsFor(this.allSections(), this.plugin?.data?.aiExcluded || {}) : { eligible: 0, indexed: 0, pending: 0, excluded: 0, indexing: false, progress: { done: 0, total: 0 } };
+    const fmtUsage = (u, model) => {
+      if (!u) return model ? esc(model) : "";
+      const cost = u.estimatedCostUsd > 0 ? ` \xB7 \u7EA6 $${u.estimatedCostUsd.toFixed(4)}` : "";
+      return `${esc(model || "")} \xB7 ${u.totalTokens.toLocaleString()} tokens${cost}`;
+    };
+    const renderCits = (cits) => (cits || []).length ? `<div class="ds-ai-cits">${cits.map((c) => `<button type="button" class="ds-ai-cit" data-date="${esc(c.date)}"><b>${esc(c.date)}${c.time ? " " + esc(c.time) : ""}</b><span>\u201C${esc(c.quote)}\u201D</span></button>`).join("")}</div>` : "";
+    const qaList = this.plugin?.data?.qaHistory || [];
+    const latestQa = qaList[0] || null;
+    const revList = this.plugin?.data?.aiReviews || [];
+    const latestRev = revList[0] || null;
+    const indexHtml = `<div class="ds-rand-card ds-ai-idxcard">
+      <div class="ds-tb-meta">
+        <b>\u8BED\u4E49\u5411\u91CF\u5E95\u5EA7</b>
+        <span class="ds-sp"></span>
+        <span>\u5DF2\u7D22\u5F15 ${stats.indexed} / ${stats.eligible} \u7BC7${stats.excluded ? ` \xB7 \u5DF2\u6392\u9664 ${stats.excluded} \u7BC7` : ""}</span>
+      </div>
+      ${!hasKey ? '<div class="ds-muted">\u8BF7\u5148\u5728\u300C\u8BBE\u7F6E \u2192 \u65E5\u8BB0\u6D41 \u2192 Gemini AI \u4E0E\u8BED\u4E49\u5411\u91CF\u300D\u4E2D\u586B\u5199 Gemini API Key\u3002\u5411\u91CF\u4EC5\u7F13\u5B58\u5728\u672C\u673A IndexedDB\uFF0C\u4E0D\u540C\u6B65\u7B14\u8BB0\u5E93\u3002</div>' : `<div class="ds-rand-foot">
+        ${stats.indexing ? `<span class="ds-atlas-sub">\u7D22\u5F15\u4E2D ${stats.progress.done}/${stats.progress.total}\u2026</span><button type="button" class="ds-asr-btn is-subtle" data-act="ai-idx-cancel">\u53D6\u6D88</button>` : `<button type="button" class="ds-asr-btn is-primary" data-act="ai-idx-sync"${!stats.pending ? " disabled" : ""}>${stats.pending ? `\u8865\u9F50\u7D22\u5F15 (${stats.pending})` : "\u7D22\u5F15\u5DF2\u5B8C\u6574"}</button>`}
+      </div>`}
+    </div>`;
+    const qaHtml = `<div class="ds-atlas-sec">
+      <div class="ds-atlas-sechd"><h5>\u6709\u636E\u53EF\u67E5\u7684\u65E5\u8BB0\u63D0\u95EE</h5><span class="ds-atlas-sub">${esc(cfg.qaModel)}</span></div>
+      <div class="ds-w-search">
+        <input type="text" class="ds-mood-inp ds-ai-qainp" placeholder="\u5411\u4F60\u7684\u5168\u5E93\u65E5\u8BB0\u63D0\u95EE\uFF08\u5982\uFF1A\u6211\u6700\u8FD1\u4E3A\u4EC0\u4E48\u5BB9\u6613\u7126\u8651\uFF1F\uFF09" value="${esc(this.aiQaInput)}">
+        <button type="button" class="ds-asr-btn is-primary" data-act="ai-ask"${!hasKey || this.aiQaBusy ? " disabled" : ""}>${this.aiQaBusy ? "\u68C0\u7D22\u4E2D\u2026" : "\u63D0\u95EE"}</button>
+      </div>
+      ${latestQa ? `<div class="ds-rand-card ds-ai-anscard">
+        <div class="ds-tb-meta"><b>${esc(latestQa.question)}</b><span class="ds-sp"></span>${!latestQa.sufficient ? '<span class="ds-tb-badge">\u8BC1\u636E\u4E0D\u8DB3</span>' : ""}</div>
+        <div class="ds-tb-text ds-cap-body">${esc(latestQa.answer)}</div>
+        ${latestQa.insufficiencyNote ? `<div class="ds-muted">${esc(latestQa.insufficiencyNote)}</div>` : ""}
+        ${renderCits(latestQa.citations)}
+        <div class="ds-ai-usage">\u53EC\u56DE ${latestQa.retrievedCount} \u7BC7 \xB7 ${fmtUsage(latestQa.usage, latestQa.modelUsed)}</div>
+      </div>` : ""}
+    </div>`;
+    const revSec = (title, items) => items?.length ? `<div class="ds-ai-rsec"><h6>${esc(title)}</h6>${items.map((it) => `<div class="ds-ai-ritem"><b>${esc(it.title)}</b><p>${esc(it.summary)}</p>${renderCits(it.citations)}</div>`).join("")}</div>` : "";
+    const revHtml = `<div class="ds-atlas-sec">
+      <div class="ds-atlas-sechd"><h5>AI \u5468\u671F\u4E0E\u8DE8\u671F\u56DE\u987E</h5><span class="ds-atlas-sub">${esc(cfg.reviewModel)}</span></div>
+      <div class="ds-chips">${AI_REVIEW_RANGES.map(([k, lb]) => `<button type="button" class="ds-chip${this.aiReviewRange === k ? " is-on" : ""}" data-airevrange="${k}">${esc(lb)}</button>`).join("")}</div>
+      <div class="ds-w-search">
+        <input type="text" class="ds-mood-inp ds-ai-revtopic" placeholder="\u53EF\u9009\u805A\u7126\u4E3B\u9898\uFF08\u7559\u7A7A\u5219\u5168\u91CF\u68B3\u7406\uFF09" value="${esc(this.aiReviewTopic)}">
+        <button type="button" class="ds-asr-btn is-primary" data-act="ai-review"${!hasKey || this.aiReviewBusy ? " disabled" : ""}>${this.aiReviewBusy ? "\u751F\u6210\u4E2D\u2026" : "\u751F\u6210\u56DE\u987E"}</button>
+      </div>
+      ${latestRev ? `<div class="ds-rand-card ds-ai-revcard">
+        <div class="ds-tb-meta"><span class="ds-tb-badge">${esc(latestRev.rangeLabel)}${latestRev.focusTopic ? " \xB7 " + esc(latestRev.focusTopic) : ""}</span><span>\u57FA\u4E8E ${latestRev.sampledCount}/${latestRev.entryCount} \u7BC7</span></div>
+        <div class="ds-trk-name">${esc(latestRev.content?.headline || "")}</div>
+        ${revSec("\u53CD\u590D\u51FA\u73B0\u7684\u4E3B\u9898", latestRev.content?.recurringThemes)}
+        ${revSec("\u53CD\u590D\u51FA\u73B0\u7684\u4EBA", latestRev.content?.recurringPeople)}
+        ${revSec("\u8BA1\u5212\u4E0E\u51B3\u5B9A\u6F14\u53D8", latestRev.content?.plansAndDecisions)}
+        ${revSec("\u6D88\u8017\u4E0E\u677E\u5F1B\u6765\u6E90", latestRev.content?.worriesAndEnergizers)}
+        ${latestRev.content?.gentleReflection ? `<div class="ds-ai-refl">${esc(latestRev.content.gentleReflection)}</div>` : ""}
+        <div class="ds-ai-usage">${fmtUsage(latestRev.usage, latestRev.modelUsed)}</div>
+      </div>` : ""}
+    </div>`;
+    body.innerHTML = `${indexHtml}${qaHtml}${revHtml}`;
+    body.querySelector(".ds-ai-qainp")?.addEventListener("input", (ev) => { this.aiQaInput = ev.target.value; });
+    body.querySelector(".ds-ai-qainp")?.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" && !ev.isComposing && hasKey && !this.aiQaBusy) {
+        ev.preventDefault();
+        void this.runAiAsk();
+      }
+    });
+    body.querySelector(".ds-ai-revtopic")?.addEventListener("input", (ev) => { this.aiReviewTopic = ev.target.value; });
+  }
+  async runAiAsk() {
+    const q = (this.q(".ds-ai-qainp")?.value || this.aiQaInput || "").trim();
+    this.aiQaInput = q;
+    if (!q || this.aiQaBusy || !this.plugin?.ai) return;
+    this.aiQaBusy = true;
+    this.renderAiTab();
+    try {
+      const rec = await this.plugin.ai.askQuestion(q, this.allSections(), this.plugin.data.aiExcluded || {}, this.aiConfig());
+      this.plugin.data.qaHistory = [rec, ...(this.plugin.data.qaHistory || [])].slice(0, 20);
+      await this.plugin.saveAll();
+    } catch (err) {
+      new import_obsidian3.Notice(`\u63D0\u95EE\u5931\u8D25\uFF1A${err?.message || err}`);
+    } finally {
+      this.aiQaBusy = false;
+      if (this.S.sheet === "atlas" && this.hubTab === "ai") this.renderAiTab();
+    }
+  }
+  async runAiReview() {
+    if (this.aiReviewBusy || !this.plugin?.ai) return;
+    const topic = (this.q(".ds-ai-revtopic")?.value || this.aiReviewTopic || "").trim();
+    this.aiReviewTopic = topic;
+    this.aiReviewBusy = true;
+    this.renderAiTab();
+    try {
+      const todayLog = logicalDate(/* @__PURE__ */ new Date(), this.settings.dayStartHour);
+      const rec = await this.plugin.ai.generateCrossReview({ rangeKey: this.aiReviewRange, focusTopic: topic }, this.allSections(), this.plugin.data.aiExcluded || {}, todayLog, this.aiConfig());
+      this.plugin.data.aiReviews = [rec, ...(this.plugin.data.aiReviews || [])].slice(0, 12);
+      await this.plugin.saveAll();
+    } catch (err) {
+      new import_obsidian3.Notice(`\u751F\u6210\u56DE\u987E\u5931\u8D25\uFF1A${err?.message || err}`);
+    } finally {
+      this.aiReviewBusy = false;
+      if (this.S.sheet === "atlas" && this.hubTab === "ai") this.renderAiTab();
+    }
+  }
+  openReader(sectionKey) {
+    if (!this.section(sectionKey)) return;
+    this.readerKey = sectionKey;
+    this.readerEchoOpen = false;
+    this.setSheet("reader");
+    const ai = this.plugin?.ai;
+    if (ai && !ai.loaded) {
+      void ai.ensureCache().then(() => {
+        if (this.S.sheet === "reader" && this.readerKey === sectionKey) this.renderReaderSheet();
+      });
+    }
+  }
+  renderReaderSheet() {
+    const head = this.q(".ds-reader-head");
+    const body = this.q(".ds-reader-body");
+    const s = this.readerKey ? this.section(this.readerKey) : null;
+    if (!head || !body || !s) return;
+    const serif = !!this.settings.readingSerif;
+    const rSize = Number(this.settings.readingFontSize) || 15;
+    const rLh = Number(this.settings.readingLineHeight) || 1.8;
+    head.innerHTML = `<button type="button" class="ds-write-back" data-act="closesheet"><span data-icon="arrow-left"></span><span class="ds-sr-only">\u8FD4\u56DE</span></button>
+      <span class="ds-reader-date">${esc(this.fmtDate(s.date))}${s.time ? " \xB7 " + esc(sectionTimeLabel(s)) : ""}</span>
+      <span class="ds-sp"></span>
+      <button type="button" class="ds-asr-btn${serif ? " is-primary" : ""}" data-act="reader-serif">\u886C\u7EBF</button>
+      <button type="button" class="ds-asr-btn" data-act="reader-size" data-delta="-1">A-</button>
+      <button type="button" class="ds-asr-btn" data-act="reader-size" data-delta="1">A+</button>
+      <button type="button" class="ds-asr-btn" data-act="reader-lh">${rLh.toFixed(1)}</button>`;
+    this.icons(head);
+    const subClean = s.buji ? s.sub.replace(/^\u8865\u8BB0\s*[·|｜:\uFF1A-]?\s*/, "") : s.sub;
+    const wText = formatWeatherLabel(s.weather);
+    const metaParts = [s.mood, wText].filter(Boolean);
+    const ctx = { resolve: (l) => this.store.resolve(l, s.path) };
+    const rendered = renderMarkdown(s.content, ctx);
+    const tags = s.allTags || s.tags || [];
+    const ai = this.plugin?.ai;
+    const echoes = ai?.loaded ? findSimilarOldEntries(s, this.allSections(), ai.cache, this.plugin?.data?.aiExcluded || {}, { minDaysApart: 30, limit: 2, minSim: 0.55 }) : [];
+    const echoHtml = echoes.length ? `<div class="ds-echo-box">
+      <button type="button" class="ds-echo-toggle" data-act="reader-echo-toggle"><span>\u65E7\u5377\u56DE\u54CD \xB7 ${echoes.length} \u7BC7\u76F8\u4F3C\u65E7\u65E5\u8BB0\uFF08\u672C\u5730\u5411\u91CF\uFF09</span><span data-icon="${this.readerEchoOpen ? "chevron-up" : "chevron-down"}"></span></button>
+      ${this.readerEchoOpen ? `<div class="ds-tb-list">${echoes.map((e) => `<button type="button" class="ds-tb-card" data-readkey="${esc(`${e.section.path}#${e.section.idx}`)}">
+        <div class="ds-tb-meta"><span class="ds-tb-badge">${Math.round(e.similarity * 100)}% \u76F8\u4F3C</span><span>${esc(e.section.date)}${e.section.mood ? " \xB7 " + esc(e.section.mood) : ""}</span></div>
+        <div class="ds-tb-text">${esc(sectionCopyText(e.section).replace(/\s+/g, " ").slice(0, 110))}</div>
+      </button>`).join("")}</div>` : ""}
+    </div>` : "";
+    body.innerHTML = `<article class="ds-reader-article" style="--ds-read-size:${rSize}px;--ds-read-lh:${rLh}">
+      ${metaParts.length ? `<div class="ds-reader-meta">${esc(metaParts.join(" \xB7 "))}</div>` : ""}
+      ${subClean ? `<h2 class="ds-reader-title">${esc(subClean)}</h2>` : ""}
+      <div class="ds-body ds-reader-prose">${rendered}</div>
+      ${tags.length ? `<div class="ds-tags ds-reader-tags">${tags.map((t) => `<button type="button" class="ds-tag" data-tag="${esc(t)}">#${esc(t)}</button>`).join("")}</div>` : ""}
+      ${echoHtml}
+    </article>`;
+    this.icons(body);
+    this.wireMedia(body);
+  }
+  renderGalleryTab() {
+    const body = this.q(".ds-atlas-body");
+    if (!body) return;
+    const featuredMap = this.plugin?.data?.featuredPhotos || {};
+    const coversMap = this.plugin?.data?.dayCovers || {};
+    const allPhotos = collectGalleryPhotos(this.days(), (l, p) => this.store.resolve(l, p), featuredMap, coversMap);
+    const featCount = allPhotos.filter((p) => p.featured).length;
+    const shown = this.galleryOnlyFeatured ? allPhotos.filter((p) => p.featured) : allPhotos;
+    if (!allPhotos.length) {
+      body.innerHTML = '<div class="ds-empty">\u65E5\u8BB0\u91CC\u8FD8\u6CA1\u6709\u7167\u7247\u3002\u5199\u65E5\u8BB0\u65F6\u63D2\u5165\u56FE\u7247\u540E\uFF0C\u8FD9\u91CC\u4F1A\u81EA\u52A8\u6C47\u603B\u6210\u7167\u7247\u753B\u67B6\u3002</div>';
+      return;
+    }
+    body.innerHTML = `<div class="ds-gal-bar">
+        <button type="button" class="ds-chip${!this.galleryOnlyFeatured ? " is-on" : ""}" data-act="gal-all">\u5168\u90E8\u7167\u7247<i>${allPhotos.length}</i></button>
+        <button type="button" class="ds-chip${this.galleryOnlyFeatured ? " is-on" : ""}" data-act="gal-feat">\u7CBE\u9009\u7167\u7247<i>${featCount}</i></button>
+      </div>
+      ${shown.length ? `<div class="ds-gal-grid">${shown.map((p, idx) => `<button type="button" class="ds-gal-tile" data-galidx="${idx}">
+        <img loading="lazy" decoding="async" alt="" src="${esc(p.url)}">
+        <span class="ds-gal-date">${esc(p.date.slice(5))}</span>
+        ${p.featured || p.isDayCover ? `<span class="ds-gal-flags">${p.featured ? '<span class="ds-gal-flag is-star">\u2605</span>' : ""}${p.isDayCover ? '<span class="ds-gal-flag">\u5C01\u9762</span>' : ""}</span>` : ""}
+      </button>`).join("")}</div>` : '<div class="ds-empty">\u8FD8\u6CA1\u6709\u6807\u8BB0\u7CBE\u9009\u7167\u7247\uFF0C\u70B9\u5F00\u4EFB\u610F\u5927\u56FE\u53EF\u4E00\u952E\u7CBE\u9009\u6216\u8BBE\u4E3A\u5F53\u65E5\u5C01\u9762\u3002</div>'}`;
+    body._galleryItems = shown;
+  }
+  renderTracksTab() {
+    const body = this.q(".ds-atlas-body");
+    if (!body) return;
+    const tracks = this.plugin?.data?.tracks || [];
+    const todayLog = logicalDate(/* @__PURE__ */ new Date(), this.settings.dayStartHour);
+    const pendingSec = this.pendingLinkEntryKey ? this.section(this.pendingLinkEntryKey) : null;
+    if (this.activeTrackId) {
+      const tr = tracks.find((x) => x.id === this.activeTrackId);
+      if (!tr) {
+        this.activeTrackId = null;
+      } else {
+        const due = isTrackDueReview(tr, todayLog);
+        const daysMap = this.store.days;
+        const resolvedLinks = (tr.links || []).map((lk, idx) => ({ lk, idx, sec: resolveTrackLink(lk, daysMap) })).sort((a, b) => (b.lk.date || "").localeCompare(a.lk.date || "") || (b.lk.linkedAt || 0) - (a.lk.linkedAt || 0));
+        let linkPickerHtml = "";
+        if (this.trackLinkOpen) {
+          const q = (this.trackLinkQuery || "").trim().toLowerCase();
+          const candidates = this.allSections().filter((s) => {
+            const tmp = makeTrackLink(s);
+            if ((tr.links || []).some((x) => sameTrackLink(x, tmp))) return false;
+            if (!q) return true;
+            return `${s.date} ${s.sub} ${s.text} ${s.mood || ""}`.toLowerCase().includes(q);
+          }).slice(0, 12);
+          linkPickerHtml = `<div class="ds-trk-picker">
+            <input type="text" class="ds-mood-inp ds-trk-pickq" placeholder="\u641C\u7D22\u5DF2\u6709\u65E5\u8BB0\u5173\u8054\u5230\u6B64\u7EBF\u7D22\u2026" value="${esc(this.trackLinkQuery)}">
+            <div class="ds-trk-picklist">${candidates.length ? candidates.map((s) => `<button type="button" class="ds-w-item" data-act="track-attach" data-key="${esc(`${s.path}#${s.idx}`)}"><b>${esc(s.date)}${s.time ? " " + esc(s.time) : ""}${s.sub ? " \xB7 " + esc(s.sub) : ""}</b><span>${esc(sectionCopyText(s).replace(/\s+/g, " ").slice(0, 70))}</span></button>`).join("") : '<div class="ds-muted">\u6CA1\u6709\u53EF\u5173\u8054\u7684\u65E5\u8BB0</div>'}</div>
+          </div>`;
+        }
+        const delConfirm = this.trackDeleteConfirmId === tr.id;
+        body.innerHTML = `<div class="ds-trk-detail">
+          <div class="ds-trk-nav">
+            <button type="button" class="ds-asr-btn" data-act="track-back">\u2190 \u5168\u90E8\u7EBF\u7D22</button>
+            <span class="ds-sp"></span>
+            ${delConfirm ? `<button type="button" class="ds-asr-btn is-danger" data-act="track-del-ok" data-tid="${esc(tr.id)}">\u786E\u8BA4\u5220\u9664</button><button type="button" class="ds-asr-btn is-subtle" data-act="track-del-no">\u53D6\u6D88</button>` : `<button type="button" class="ds-asr-btn is-subtle" data-act="track-del" data-tid="${esc(tr.id)}">\u5220\u9664</button>`}
+          </div>
+          <div class="ds-trk-headcard">
+            <div class="ds-trk-title-row"><h4>${esc(tr.title)}</h4>${due ? '<span class="ds-tb-badge">\u8BE5\u56DE\u770B\u4E86</span>' : ""}</div>
+            <div class="ds-trk-statuses">${TRACK_STATUSES.map(([st, lb]) => `<button type="button" class="ds-chip${tr.status === st ? " is-on" : ""}" data-trkstatus="${st}" data-tid="${esc(tr.id)}">${esc(lb)}</button>`).join("")}</div>
+            <div class="ds-trk-editgrid">
+              <label class="ds-trk-lbl"><span>\u4E0B\u4E00\u6B65</span><input type="text" class="ds-mood-inp ds-trk-nextinp" maxlength="120" placeholder="\u5199\u4E0B\u4E0B\u6B21\u63A5\u7740\u505A\u7684\u4E00\u5C0F\u6B65\u2026" value="${esc(tr.nextStep || "")}"></label>
+              <label class="ds-trk-lbl"><span>\u81EA\u9009\u56DE\u770B\u65E5</span><input type="date" class="ds-mood-inp ds-trk-revdate" value="${esc(tr.reviewDate || "")}"></label>
+            </div>
+            <div class="ds-trk-actions">
+              <button type="button" class="ds-asr-btn is-primary" data-act="track-save" data-tid="${esc(tr.id)}">\u4FDD\u5B58\u66F4\u65B0</button>
+              <button type="button" class="ds-asr-btn" data-act="track-snooze" data-days="7" data-tid="${esc(tr.id)}">+7 \u5929</button>
+              <button type="button" class="ds-asr-btn" data-act="track-snooze" data-days="30" data-tid="${esc(tr.id)}">+30 \u5929</button>
+              ${tr.reviewDate ? `<button type="button" class="ds-asr-btn is-subtle" data-act="track-clear-rev" data-tid="${esc(tr.id)}">\u6E05\u9664\u56DE\u770B</button>` : ""}
+            </div>
+          </div>
+          <div class="ds-trk-cta">
+            <button type="button" class="ds-asr-btn is-primary" data-act="track-followup" data-tid="${esc(tr.id)}">\u8BB0\u5F55\u540E\u7EED</button>
+            <button type="button" class="ds-asr-btn" data-act="track-link-toggle">${this.trackLinkOpen ? "\u6536\u8D77\u5173\u8054" : "\u5173\u8054\u5DF2\u6709\u65E5\u8BB0"}</button>
+          </div>
+          ${linkPickerHtml}
+          <div class="ds-atlas-sec">
+            <div class="ds-atlas-sechd"><h5>\u53D1\u5C55\u65F6\u95F4\u7EBF</h5><span class="ds-atlas-sub">${resolvedLinks.length} \u7BC7</span></div>
+            ${resolvedLinks.length ? `<div class="ds-trk-timeline">${resolvedLinks.map(({ lk, idx, sec }) => `<div class="ds-trk-node">
+              <div class="ds-tb-meta"><span>${esc(lk.date)}${sec?.time ? " \xB7 " + esc(sec.time) : ""}${sec?.mood ? " \xB7 " + esc(sec.mood) : ""}</span><span class="ds-sp"></span><button type="button" class="ds-asr-btn is-subtle" data-date="${esc(lk.date)}">\u67E5\u770B\u5F53\u5929</button><button type="button" class="ds-asr-btn is-subtle" data-act="track-unlink" data-tid="${esc(tr.id)}" data-lidx="${idx}">\u89E3\u9664\u5173\u8054</button></div>
+              <div class="ds-tb-text">${esc(sec ? sectionCopyText(sec).replace(/\s+/g, " ").slice(0, 120) : (lk.snippet || "\uFF08\u539F\u65E5\u8BB0\u5DF2\u79FB\u52A8\u6216\u5220\u9664\uFF09"))}</div>
+            </div>`).join("")}</div>` : '<div class="ds-muted">\u8FD8\u6CA1\u6709\u5173\u8054\u65E5\u8BB0\uFF0C\u70B9\u4E0A\u65B9\u300C\u8BB0\u5F55\u540E\u7EED\u300D\u6216\u300C\u5173\u8054\u5DF2\u6709\u65E5\u8BB0\u300D\u5F00\u59CB\u4E32\u8054\u3002</div>'}
+          </div>
+        </div>`;
+        body.querySelector(".ds-trk-pickq")?.addEventListener("input", (ev) => {
+          this.trackLinkQuery = ev.target.value;
+          this.renderTracksTab();
+          const inp = this.q(".ds-trk-pickq");
+          if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
+        });
+        return;
+      }
+    }
+    const counts = { active: 0, paused: 0, done: 0 };
+    tracks.forEach((t) => { counts[t.status] = (counts[t.status] || 0) + 1; });
+    const filtered = tracks.filter((t) => t.status === this.trackStatusFilter).sort((a, b) => (isTrackDueReview(b, todayLog) ? 1 : 0) - (isTrackDueReview(a, todayLog) ? 1 : 0) || (b.updatedAt || 0) - (a.updatedAt || 0));
+    const pendingBanner = pendingSec ? `<div class="ds-hub-banner"><span>\u9009\u62E9\u4E00\u6761\u7EBF\u7D22\u5173\u8054\u65E5\u8BB0\uFF1A<b>${esc(pendingSec.date)}${pendingSec.sub ? " \xB7 " + esc(pendingSec.sub) : ""}</b></span><button type="button" class="ds-asr-btn is-subtle" data-act="clear-pending-link">\u53D6\u6D88</button></div>` : "";
+    const newForm = this.trackNewOpen ? `<div class="ds-hub-form">
+      <input type="text" class="ds-mood-inp ds-ntrk-title" maxlength="60" placeholder="\u5173\u6CE8\u4E8B\u9879\u540D\u79F0\uFF08\u5982\uFF1A\u6301\u7EED\u5B66\u82F1\u8BED / \u642C\u5BB6\u8BA1\u5212\uFF09">
+      <input type="text" class="ds-mood-inp ds-ntrk-next" maxlength="120" placeholder="\u4E0B\u4E00\u6B65\uFF08\u53EF\u9009\uFF09">
+      <div class="ds-hub-form-row">
+        <label class="ds-trk-lbl-inline"><span>\u56DE\u770B\u65E5\u671F</span><input type="date" class="ds-mood-inp ds-ntrk-rev"></label>
+        <span class="ds-sp"></span>
+        <button type="button" class="ds-asr-btn is-subtle" data-act="track-new-toggle">\u53D6\u6D88</button>
+        <button type="button" class="ds-asr-btn is-primary" data-act="track-create">\u521B\u5EFA${pendingSec ? "\u5E76\u5173\u8054" : ""}</button>
+      </div>
+    </div>` : "";
+    body.innerHTML = `${pendingBanner}
+      <div class="ds-gal-bar">
+        ${TRACK_STATUSES.map(([st, lb]) => `<button type="button" class="ds-chip${this.trackStatusFilter === st ? " is-on" : ""}" data-trkfilter="${st}">${esc(lb)}<i>${counts[st] || 0}</i></button>`).join("")}
+        <span class="ds-sp"></span>
+        <button type="button" class="ds-asr-btn is-primary" data-act="track-new-toggle">+ \u65B0\u5EFA\u5173\u6CE8</button>
+      </div>
+      ${newForm}
+      ${filtered.length ? `<div class="ds-tb-list">${filtered.map((t) => {
+        const due = isTrackDueReview(t, todayLog);
+        const lastDate = (t.links || []).map((x) => x.date).filter(Boolean).sort().pop() || "";
+        return `<div class="ds-rand-card ds-trk-card">
+          <div class="ds-tb-meta">
+            <b class="ds-trk-name">${esc(t.title)}</b>
+            ${due ? '<span class="ds-tb-badge">\u8BE5\u56DE\u770B\u4E86</span>' : t.reviewDate ? `<span>\u56DE\u770B ${esc(t.reviewDate)}</span>` : ""}
+            <span class="ds-sp"></span>
+            <span>${(t.links || []).length} \u7BC7${lastDate ? " \xB7 " + esc(lastDate) : ""}</span>
+          </div>
+          ${t.nextStep ? `<div class="ds-trk-next">\u4E0B\u4E00\u6B65\uFF1A${esc(t.nextStep)}</div>` : ""}
+          <div class="ds-rand-foot">
+            ${pendingSec ? `<button type="button" class="ds-asr-btn is-primary" data-act="track-bind-pending" data-tid="${esc(t.id)}">\u5173\u8054\u5230\u6B64\u7EBF\u7D22</button>` : `<button type="button" class="ds-asr-btn" data-act="track-followup" data-tid="${esc(t.id)}">\u8BB0\u5F55\u540E\u7EED</button><button type="button" class="ds-asr-btn is-primary" data-act="track-open" data-tid="${esc(t.id)}">\u65F6\u95F4\u7EBF</button>`}
+          </div>
+        </div>`;
+      }).join("")}</div>` : '<div class="ds-empty">\u6682\u65E0\u8BE5\u72B6\u6001\u7684\u6301\u7EED\u5173\u6CE8\u3002\u4E00\u4EF6\u4E8B\u65AD\u5F00\u540E\uFF0C\u4ECE\u8FD9\u91CC\u968F\u65F6\u63A5\u7740\u5199\uFF0C\u4E0D\u8865\u6253\u5361\u3002</div>'}`;
+  }
+  renderCapsulesTab() {
+    const body = this.q(".ds-atlas-body");
+    if (!body) return;
+    const capsules = this.plugin?.data?.capsules || [];
+    const todayLog = logicalDate(/* @__PURE__ */ new Date(), this.settings.dayStartHour);
+    const defaultUnlock = shiftYmd(todayLog, 30);
+    const sourceSec = this.pendingLinkEntryKey && this.capsuleNewOpen ? this.section(this.pendingLinkEntryKey) : null;
+    const newForm = this.capsuleNewOpen ? `<div class="ds-hub-form">
+      <input type="text" class="ds-mood-inp ds-ncap-title" maxlength="60" placeholder="\u80F6\u56CA\u6807\u9898\uFF08\u5982\uFF1A\u7ED9\u534A\u5E74\u540E\u7684\u81EA\u5DF1\uFF09" value="${esc(sourceSec?.sub || "")}">
+      <textarea class="ds-ncap-body" rows="4" placeholder="\u5199\u4E0B\u60F3\u5C01\u5B58\u7ED9\u672A\u6765\u7684\u8BDD\u2026">${esc(sourceSec ? sectionCopyText(sourceSec) : "")}</textarea>
+      <div class="ds-hub-form-row">
+        <label class="ds-trk-lbl-inline"><span>\u5F00\u542F\u65E5\u671F</span><input type="date" class="ds-mood-inp ds-ncap-date" value="${esc(defaultUnlock)}"></label>
+        <button type="button" class="ds-asr-btn" data-cap-preset="30">+30\u5929</button>
+        <button type="button" class="ds-asr-btn" data-cap-preset="90">+90\u5929</button>
+        <button type="button" class="ds-asr-btn" data-cap-preset="365">+1\u5E74</button>
+      </div>
+      <div class="ds-hub-form-row">
+        <span class="ds-sp"></span>
+        <button type="button" class="ds-asr-btn is-subtle" data-act="cap-new-toggle">\u53D6\u6D88</button>
+        <button type="button" class="ds-asr-btn is-primary" data-act="cap-create">\u5C01\u5B58\u80F6\u56CA</button>
+      </div>
+    </div>` : "";
+    const decorated = capsules.map((c) => ({ c, st: capsuleState(c, todayLog) }));
+    const order = { due: 0, sealed: 1, opened: 2 };
+    decorated.sort((a, b) => order[a.st.status] - order[b.st.status] || a.c.unlockDate.localeCompare(b.c.unlockDate));
+    const listHtml = decorated.length ? `<div class="ds-tb-list">${decorated.map(({ c, st }) => {
+      const delConf = this.capsuleDeleteConfirmId === c.id;
+      const earlyConf = this.capsuleEarlyConfirmId === c.id;
+      if (st.status === "due") {
+        return `<div class="ds-rand-card ds-cap-card is-due">
+          <div class="ds-tb-meta"><span class="ds-tb-badge">\u5DF2\u5230\u671F\u53EF\u62C6\u5C01</span><span>\u5199\u4E8E ${esc(c.createdDate)} \xB7 \u7EA6\u5B9A ${esc(c.unlockDate)}</span></div>
+          <div class="ds-trk-name">${esc(c.title)}</div>
+          <div class="ds-rand-foot"><button type="button" class="ds-asr-btn is-primary" data-act="cap-open" data-cid="${esc(c.id)}">\u62C6\u5C01\u80F6\u56CA</button></div>
+        </div>`;
+      }
+      if (st.status === "sealed") {
+        return `<div class="ds-rand-card ds-cap-card is-sealed">
+          <div class="ds-tb-meta"><span class="ds-tb-badge">\u5C01\u5B58\u4E2D \xB7 \u8FD8\u6709 ${st.daysLeft} \u5929</span><span>\u5199\u4E8E ${esc(c.createdDate)} \xB7 ${esc(c.unlockDate)} \u5F00\u542F</span></div>
+          <div class="ds-trk-name">${esc(c.title)}</div>
+          <div class="ds-muted">\u5185\u5BB9\u5DF2\u5C01\u5B58\uFF0C\u5230\u671F\u540E\u53EF\u62C6\u5F00\u9605\u8BFB\u5E76\u5199\u56DE\u4FE1\u3002</div>
+          <div class="ds-rand-foot">
+            ${earlyConf ? `<button type="button" class="ds-asr-btn is-primary" data-act="cap-open" data-cid="${esc(c.id)}">\u786E\u8BA4\u63D0\u524D\u62C6\u5C01</button><button type="button" class="ds-asr-btn is-subtle" data-act="cap-early-no">\u53D6\u6D88</button>` : `<button type="button" class="ds-asr-btn is-subtle" data-act="cap-early" data-cid="${esc(c.id)}">\u63D0\u524D\u5F00\u542F</button>`}
+            ${delConf ? `<button type="button" class="ds-asr-btn is-danger" data-act="cap-del-ok" data-cid="${esc(c.id)}">\u786E\u8BA4\u5220\u9664</button>` : `<button type="button" class="ds-asr-btn is-subtle" data-act="cap-del" data-cid="${esc(c.id)}">\u5220\u9664</button>`}
+          </div>
+        </div>`;
+      }
+      return `<div class="ds-rand-card ds-cap-card is-opened">
+        <div class="ds-tb-meta"><span>\u5DF2\u62C6\u5C01 \xB7 \u5199\u4E8E ${esc(c.createdDate)}${c.mood ? " \xB7 " + esc(c.mood) : ""}</span></div>
+        <div class="ds-trk-name">${esc(c.title)}</div>
+        <div class="ds-tb-text ds-cap-body">${esc(c.body)}</div>
+        <div class="ds-rand-foot">
+          ${c.replyDate ? `<button type="button" class="ds-asr-btn" data-date="${esc(c.replyDate)}">\u67E5\u770B\u56DE\u4FE1 (${esc(c.replyDate)})</button>` : `<button type="button" class="ds-asr-btn is-primary" data-act="cap-reply" data-cid="${esc(c.id)}">\u5199\u56DE\u4FE1</button>`}
+          ${delConf ? `<button type="button" class="ds-asr-btn is-danger" data-act="cap-del-ok" data-cid="${esc(c.id)}">\u786E\u8BA4\u5220\u9664</button>` : `<button type="button" class="ds-asr-btn is-subtle" data-act="cap-del" data-cid="${esc(c.id)}">\u5220\u9664</button>`}
+        </div>
+      </div>`;
+    }).join("")}</div>` : '<div class="ds-empty">\u8FD8\u6CA1\u6709\u65F6\u95F4\u80F6\u56CA\u3002\u53EF\u4EE5\u65B0\u5199\u4E00\u5C01\u5C01\u5B58\u7ED9\u672A\u6765\uFF0C\u6216\u5728\u4EFB\u610F\u65E5\u8BB0\u5361\u7247\u7684 \u22EF \u83DC\u5355\u4E2D\u5C01\u5B58\u3002</div>';
+    body.innerHTML = `<div class="ds-gal-bar"><span class="ds-atlas-sub">${capsules.length} \u4E2A\u80F6\u56CA</span><span class="ds-sp"></span><button type="button" class="ds-asr-btn is-primary" data-act="cap-new-toggle">+ \u5C01\u5B58\u65B0\u80F6\u56CA</button></div>${newForm}${listHtml}`;
+  }
+  renderWriteContextBanner() {
+    const el = this.q(".ds-write-ctx");
+    if (!el) return;
+    if (this.pendingTrackId) {
+      const tr = (this.plugin?.data?.tracks || []).find((x) => x.id === this.pendingTrackId);
+      if (tr) {
+        el.hidden = false;
+        el.innerHTML = `<span>\u6B63\u4E3A\u7EBF\u7D22\u300C<b>${esc(tr.title)}</b>\u300D\u8BB0\u5F55\u540E\u7EED</span><button type="button" class="ds-asr-btn is-subtle" data-act="clear-write-ctx">\u53D6\u6D88\u5173\u8054</button>`;
+        return;
+      }
+      this.pendingTrackId = null;
+    }
+    if (this.pendingCapsuleId) {
+      const cap = (this.plugin?.data?.capsules || []).find((x) => x.id === this.pendingCapsuleId);
+      if (cap) {
+        el.hidden = false;
+        el.innerHTML = `<span>\u6B63\u5728\u7ED9\u65F6\u95F4\u80F6\u56CA\u300C<b>${esc(cap.title)}</b>\u300D\u5199\u56DE\u4FE1</span><button type="button" class="ds-asr-btn is-subtle" data-act="clear-write-ctx">\u53D6\u6D88</button>`;
+        return;
+      }
+      this.pendingCapsuleId = null;
+    }
+    el.hidden = true;
+    el.innerHTML = "";
+  }
+  openShareStudio(sectionKey) {
+    const s = this.section(sectionKey);
+    if (!s) return;
+    this.shareState = {
+      sectionKey,
+      date: s.date,
+      scope: "entry",
+      theme: "paper",
+      showPhotos: true,
+      showMeta: true,
+      showTags: true,
+      showDateFooter: true
+    };
+    this.setSheet("share");
+  }
+  async renderShareSheet() {
+    const body = this.q(".ds-share-body");
+    const st = this.shareState;
+    if (!body || !st) return;
+    const sec = this.section(st.sectionKey);
+    const dayObj = sec ? this.store.days.get(sec.path) : this.days().find((d) => d.date === st.date);
+    const sections = st.scope === "day" && dayObj?.sections?.length ? dayObj.sections : sec ? [sec] : [];
+    if (!sections.length) {
+      body.innerHTML = '<div class="ds-empty">\u627E\u4E0D\u5230\u8981\u5BFC\u51FA\u7684\u65E5\u8BB0\u3002</div>';
+      return;
+    }
+    const dayCount = dayObj?.sections?.length || 1;
+    body.innerHTML = `<div class="ds-share-preview-wrap"><canvas class="ds-share-canvas"></canvas></div>
+      <div class="ds-share-ctrl">
+        <div class="ds-share-row">
+          <span class="ds-share-lbl">\u8303\u56F4</span>
+          <div class="ds-chips">
+            <button type="button" class="ds-chip${st.scope === "entry" ? " is-on" : ""}" data-share-scope="entry">\u672C\u7BC7</button>
+            ${dayCount > 1 ? `<button type="button" class="ds-chip${st.scope === "day" ? " is-on" : ""}" data-share-scope="day">\u6574\u5929 (${dayCount}\u7BC7)</button>` : ""}
+          </div>
+        </div>
+        <div class="ds-share-row">
+          <span class="ds-share-lbl">\u7EB8\u8D28</span>
+          <div class="ds-chips">${Object.entries(SHARE_THEMES).map(([k, v]) => `<button type="button" class="ds-chip${st.theme === k ? " is-on" : ""}" data-share-theme="${k}">${esc(v.label)}</button>`).join("")}</div>
+        </div>
+        <div class="ds-share-row">
+          <span class="ds-share-lbl">\u5143\u7D20</span>
+          <div class="ds-chips">
+            <button type="button" class="ds-chip${st.showPhotos ? " is-on" : ""}" data-share-opt="showPhotos">\u7167\u7247</button>
+            <button type="button" class="ds-chip${st.showMeta ? " is-on" : ""}" data-share-opt="showMeta">\u5FC3\u60C5\u4E0E\u5929\u6C14</button>
+            <button type="button" class="ds-chip${st.showTags ? " is-on" : ""}" data-share-opt="showTags">\u6807\u7B7E</button>
+            <button type="button" class="ds-chip${st.showDateFooter ? " is-on" : ""}" data-share-opt="showDateFooter">\u65E5\u671F\u843D\u6B3E</button>
+          </div>
+        </div>
+        <div class="ds-share-actions">
+          <button type="button" class="ds-asr-btn" data-act="share-copy">\u590D\u5236\u56FE\u7247</button>
+          <button type="button" class="ds-asr-btn is-primary" data-act="share-save">\u4FDD\u5B58 / \u5206\u4EAB\u957F\u56FE</button>
+        </div>
+      </div>`;
+    const canvas = body.querySelector(".ds-share-canvas");
+    if (canvas) {
+      await renderShareCardToCanvas(canvas, { date: st.date, sections, resolveImg: (l, p) => this.store.resolve(l, p) }, st);
+    }
+  }
+  async exportShareImage(mode = "save") {
+    const canvas = this.q(".ds-share-canvas");
+    const st = this.shareState;
+    if (!canvas || !st) return;
+    const blob = await new Promise((resolve) => canvas.toBlob((b) => resolve(b), "image/png"));
+    if (!blob) {
+      this.toast("\u5BFC\u51FA\u56FE\u7247\u5931\u8D25");
+      return;
+    }
+    const filename = `diary-${st.date}${st.scope === "day" ? "-day" : ""}.png`;
+    if (mode === "copy") {
+      try {
+        if (navigator.clipboard?.write && typeof ClipboardItem === "function") {
+          await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+          this.toast("\u5DF2\u590D\u5236\u957F\u56FE\u5230\u526A\u8D34\u677F");
+          return;
+        }
+      } catch {}
+      this.toast("\u5F53\u524D\u8BBE\u5907\u4E0D\u652F\u6301\u76F4\u63A5\u590D\u5236\u56FE\u7247\uFF0C\u8BF7\u70B9\u4FDD\u5B58/\u5206\u4EAB");
+      return;
+    }
+    try {
+      if (typeof File === "function" && navigator.share && navigator.canShare) {
+        const file = new File([blob], filename, { type: "image/png" });
+        if (navigator.canShare({ files: [file] })) {
+          await navigator.share({ files: [file], title: `\u65E5\u8BB0 ${st.date}` });
+          return;
+        }
+      }
+    } catch (err) {
+      if (err?.name === "AbortError") return;
+    }
+    const url = URL.createObjectURL(blob);
+    const a = this.root.ownerDocument.createElement("a");
+    a.href = url;
+    a.download = filename;
+    a.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 2000);
+    this.toast(`\u5DF2\u5BFC\u51FA ${filename}`);
   }
   renderAtlas(forceShuffle = false) {
     const body = this.q(".ds-atlas-body");
@@ -5232,13 +6889,22 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
     if (!this.S.month) this.S.month = (days[0]?.date || ymd(/* @__PURE__ */ new Date())).slice(0, 7);
     const [y, m] = this.S.month.split("-").map(Number), first = new Date(y, m - 1, 1), n = new Date(y, m, 0).getDate();
     if (!this.visibleMonth) this.setHeaderMonth(this.S.month);
-    const has = new Set(days.map((d) => d.date));
-    let h = `<div class="ds-mhd"><button type="button" class="clickable-icon" data-mnav="-1"><span data-icon="chevron-left"></span><span class="ds-sr-only">\u4E0A\u4E2A\u6708</span></button><b>${y} \u5E74 ${m} \u6708</b><button type="button" class="clickable-icon" data-mnav="1"><span data-icon="chevron-right"></span><span class="ds-sr-only">\u4E0B\u4E2A\u6708</span></button></div><div class="ds-mgrid">`;
+    const countByDate = /* @__PURE__ */ new Map();
+    let monthTotal = 0;
+    for (const d of days) {
+      const c = (d.sections || []).length;
+      if (c > 0) {
+        countByDate.set(d.date, c);
+        if (d.date.startsWith(this.S.month)) monthTotal += c;
+      }
+    }
+    let h = `<div class="ds-mhd"><button type="button" class="clickable-icon" data-mnav="-1"><span data-icon="chevron-left"></span><span class="ds-sr-only">\u4E0A\u4E2A\u6708</span></button><b>${y} \u5E74 ${m} \u6708${monthTotal ? ` <span class="ds-mhd-cnt">${monthTotal} \u7BC7</span>` : ""}</b><button type="button" class="clickable-icon" data-mnav="1"><span data-icon="chevron-right"></span><span class="ds-sr-only">\u4E0B\u4E2A\u6708</span></button></div><div class="ds-mgrid">`;
     h += "\u65E5\u4E00\u4E8C\u4E09\u56DB\u4E94\u516D".split("").map((w) => `<span class="ds-w">${w}</span>`).join("");
     for (let i = 0; i < first.getDay(); i++) h += "<span></span>";
     for (let d = 1; d <= n; d++) {
       const k2 = `${y}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
-      h += has.has(k2) ? `<button type="button" class="ds-md is-has${this.S.date === k2 ? " is-sel" : ""}" data-date="${k2}">${d}</button>` : `<span class="ds-md">${d}</span>`;
+      const cnt = countByDate.get(k2) || 0;
+      h += cnt ? `<button type="button" class="ds-md is-has${this.S.date === k2 ? " is-sel" : ""}" data-date="${k2}"><span>${d}</span><i class="ds-md-cnt">${cnt}</i></button>` : `<span class="ds-md">${d}</span>`;
     }
     const el = this.q(".ds-mcal");
     if (!el) return;
@@ -5250,9 +6916,12 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
     const key = `${s.path}#${s.idx}`;
     const long = s.text.length > 150 || s.hasImg && s.text.length > 75 || s.content.split("\n").length > 8;
     const wText = formatWeatherLabel(s.weather);
+    const vKey = entryVectorKey(s);
+    const aiExcl = !!this.plugin?.data?.aiExcluded?.[vKey];
     const moodHtml = s.mood ? `<button type="button" class="ds-cmood${this.S.mood === s.mood ? " is-on" : ""}" data-moodchip="${esc(s.mood)}">${esc(s.mood)}</button>` : "";
     const weatherHtml = wText ? `<span class="ds-cweather">${esc(wText)}</span>` : "";
-    const when = `${s.time ? `<span class="ds-t">${esc(sectionTimeLabel(s))}</span>${s.late && !s.buji ? '<span class="ds-late">\u51CC\u6668</span>' : ""}${s.buji ? '<span class="ds-buji-mark">\xB7 \u8865\u8BB0</span>' : ""}` : ""}${moodHtml}${weatherHtml}`;
+    const exclHtml = aiExcl ? '<span class="ds-cexcl">\u4E0D\u53C2\u4E0E AI</span>' : "";
+    const when = `${s.time ? `<span class="ds-t">${esc(sectionTimeLabel(s))}</span>${s.late && !s.buji ? '<span class="ds-late">\u51CC\u6668</span>' : ""}${s.buji ? '<span class="ds-buji-mark">\xB7 \u8865\u8BB0</span>' : ""}` : ""}${moodHtml}${weatherHtml}${exclHtml}`;
     const subClean = s.buji ? s.sub.replace(/^\u8865\u8BB0\s*[·|｜:\uFF1A-]?\s*/, "") : s.sub;
     const sub = subClean ? `<h3 class="ds-sub">${highlight(`>${esc(subClean)}<`, this.S.q).slice(1, -1)}</h3>` : "";
     const ctx = { resolve: (l) => this.store.resolve(l, s.path) };
@@ -5276,7 +6945,7 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
     return `<article class="ds-card${s.buji ? " is-buji" : ""}" data-key="${esc(key)}">
       <header class="ds-chead">${when}<span class="ds-badges">${s.hasVoice ? '<span data-icon="mic"></span>' : ""}</span>
         <button type="button" class="ds-kebab clickable-icon" data-menu="${esc(key)}"><span data-icon="more-horizontal"></span><span class="ds-sr-only">\u66F4\u591A</span></button>
-        ${this.S.menu === key ? `<div class="ds-menu" role="menu"><button type="button" data-copykey="${esc(key)}"><span data-icon="copy"></span>\u590D\u5236</button><button type="button" data-editkey="${esc(key)}"><span data-icon="pencil"></span>\u7F16\u8F91</button><button type="button" data-openkey="${esc(key)}"><span data-icon="file-text"></span>\u6253\u5F00\u6E90\u6587\u4EF6</button><button type="button" data-delkey="${esc(key)}" class="mod-warning"><span data-icon="trash-2"></span>\u5220\u9664</button></div>` : ""}
+        ${this.S.menu === key ? `<div class="ds-menu" role="menu"><button type="button" data-readkey="${esc(key)}"><span data-icon="book-open"></span>\u6C89\u6D78\u9605\u8BFB</button><button type="button" data-copykey="${esc(key)}"><span data-icon="copy"></span>\u590D\u5236</button><button type="button" data-editkey="${esc(key)}"><span data-icon="pencil"></span>\u7F16\u8F91</button><button type="button" data-sharekey="${esc(key)}"><span data-icon="image"></span>\u751F\u6210\u5206\u4EAB\u957F\u56FE</button><button type="button" data-trackkey="${esc(key)}"><span data-icon="git-branch"></span>\u52A0\u5165\u6301\u7EED\u5173\u6CE8</button><button type="button" data-capkey="${esc(key)}"><span data-icon="clock"></span>\u5C01\u5B58\u4E3A\u65F6\u95F4\u80F6\u56CA</button><button type="button" data-exclkey="${esc(key)}"><span data-icon="shield-off"></span>${aiExcl ? "\u6062\u590D\u53C2\u4E0E AI" : "\u6392\u9664 AI \u5904\u7406"}</button><button type="button" data-openkey="${esc(key)}"><span data-icon="file-text"></span>\u6253\u5F00\u6E90\u6587\u4EF6</button><button type="button" data-delkey="${esc(key)}" class="mod-warning"><span data-icon="trash-2"></span>\u5220\u9664</button></div>` : ""}
       </header>
       ${sub}
       <div class="ds-body-wrap${showClamp ? " is-clamped" : ""}"${showClamp ? ` style="max-height:${CLAMP_PX}px"` : ""}><div class="ds-body">${rendered}</div></div>
@@ -5306,7 +6975,12 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
     else if (!this.store.loaded) el.innerHTML = '<div class="ds-empty">\u8BFB\u53D6\u4E2D\u2026</div>';
     else if (!this.days().length) el.innerHTML = `<div class="ds-empty">\u300C${esc(this.store.folder)}\u300D\u91CC\u8FD8\u6CA1\u6709\u65E5\u8BB0\u3002<br>\u70B9\u53F3\u4E0B\u89D2\u6309\u94AE\u5199\u4E0B\u7B2C\u4E00\u6761\u5427\u3002</div>`;
     else if (!all.length) el.innerHTML = '<div class="ds-empty">\u6CA1\u6709\u627E\u5230\u5339\u914D\u7684\u65E5\u8BB0</div>';
-    else el.innerHTML = days.map((d) => `<section class="ds-day" data-date="${d.date}">${this.dayHeadHtml(d, todayLog)}${d.sections.map((s, i) => this.card(s, i === d.sections.length - 1 ? d.dayTags || [] : [])).join("")}</section>`).join("") + (all.length > days.length ? `<button type="button" class="ds-loadmore" data-act="more">\u52A0\u8F7D\u66F4\u65E9\u7684\u65E5\u8BB0\uFF08\u8FD8\u6709 ${all.length - days.length} \u5929\uFF09</button>` : "");
+    else el.innerHTML = days.map((d) => {
+      const coverPath = this.plugin?.data?.dayCovers?.[d.date];
+      const coverRes = coverPath ? this.store.resolve(coverPath, d.path) : null;
+      const coverHtml = coverRes?.url ? `<button type="button" class="ds-day-cover" data-cover-date="${esc(d.date)}" data-cover-path="${esc(coverRes.path)}" data-cover-url="${esc(coverRes.url)}"><img loading="lazy" decoding="async" alt="" src="${esc(coverRes.url)}"></button>` : "";
+      return `<section class="ds-day" data-date="${d.date}">${this.dayHeadHtml(d, todayLog)}${coverHtml}${d.sections.map((s, i) => this.card(s, i === d.sections.length - 1 ? d.dayTags || [] : [])).join("")}</section>`;
+    }).join("") + (all.length > days.length ? `<button type="button" class="ds-loadmore" data-act="more">\u52A0\u8F7D\u66F4\u65E9\u7684\u65E5\u8BB0\uFF08\u8FD8\u6709 ${all.length - days.length} \u5929\uFF09</button>` : "");
     this.hasMoreDays = !this.searchModal?.open && all.length > days.length;
     this.icons(el);
     this.wireMedia(el);
@@ -5325,10 +6999,16 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
     if (this.S.mood) parts.push(`\u5FC3\u60C5\uFF1A${this.S.mood}`);
     if (this.S.tag) parts.push("#" + this.S.tag);
     if (this.S.q) parts.push("\u201C" + this.S.q + "\u201D");
+    const navDates = this.days().map((d) => d.date).sort();
+    const curDateIdx = this.S.date ? navDates.indexOf(this.S.date) : -1;
+    const prevDate = curDateIdx > 0 ? navDates[curDateIdx - 1] : null;
+    const nextDate = curDateIdx >= 0 && curDateIdx < navDates.length - 1 ? navDates[curDateIdx + 1] : null;
+    const jumpHtml = this.S.date ? `<span class="ds-jump-nav"><button type="button" class="ds-jump-btn" data-jumpdate="${esc(prevDate || "")}"${prevDate ? "" : " disabled"}>\u2039 \u524D\u4E00\u5929</button><button type="button" class="ds-jump-btn" data-jumpdate="${esc(nextDate || "")}"${nextDate ? "" : " disabled"}>\u540E\u4E00\u5929 \u203A</button></span>` : "";
+    const semBtnHtml = this.S.q.trim() && this.settings?.geminiApiKey ? `<button type="button" class="ds-jump-btn${this.semanticMode ? " is-on" : ""}" data-act="toggle-semantic">${this.semanticBusy ? "\u8BED\u4E49\u68C0\u7D22\u4E2D\u2026" : this.semanticMode ? "\u8BED\u4E49\u6DF7\u5408 \u2713" : "\u5207\u8BED\u4E49\u6DF7\u5408"}</button>` : "";
     f.hidden = !parts.length;
     this.root.toggleClass("has-filters", !!parts.length);
     this.root.querySelector(".ds-searchclear").hidden = !this.S.q;
-    f.innerHTML = parts.length ? `<div class="ds-filter-pills">${parts.map((p) => `<span class="ds-active-pill">${esc(p)}</span>`).join("")}</div><span class="ds-active-count">${n} \u7BC7</span><button type="button" data-act="clear">\u6E05\u9664</button>` : "";
+    f.innerHTML = parts.length ? `<div class="ds-filter-pills">${parts.map((p) => `<span class="ds-active-pill">${esc(p)}</span>`).join("")}</div>${jumpHtml}${semBtnHtml}<span class="ds-active-count">${n} \u7BC7</span><button type="button" data-act="clear">\u6E05\u9664</button>` : "";
     if (this.S.sheet !== "edit") {
       this.editComposer?.destroy();
       this.editComposer = null;
@@ -5505,18 +7185,26 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
     const stripThumb = target.closest(".ds-strip-thumb");
     if (stripThumb) {
       const card = stripThumb.closest(".ds-card");
+      const sec = card ? this.section(card.dataset.key) : null;
       const imgs = card ? [...card.querySelectorAll(".ds-body .ds-img img")] : [];
       if (imgs.length) {
-        const items = imgs.map((x) => ({ url: x.src, path: x.dataset.path || "" }));
+        const items = imgs.map((x) => ({ url: x.src, path: x.dataset.path || "", date: sec?.date || "" }));
         this.lightbox?.open(items, Math.max(0, Number(stripThumb.dataset.stripIdx) || 0));
       }
       return;
     }
+    const dayCoverBtn = target.closest(".ds-day-cover");
+    if (dayCoverBtn) {
+      this.lightbox?.open([{ url: dayCoverBtn.dataset.coverUrl || "", path: dayCoverBtn.dataset.coverPath || "", date: dayCoverBtn.dataset.coverDate || "" }], 0);
+      return;
+    }
     const img = target.closest(".ds-img img");
     if (img) {
-      const scope = img.closest(".ds-card") || img.closest(".ds-body") || this.root;
+      const card = img.closest(".ds-card");
+      const sec = card ? this.section(card.dataset.key) : null;
+      const scope = card || img.closest(".ds-body") || this.root;
       const imgs = [...scope.querySelectorAll(".ds-img img")];
-      const items = imgs.map((x) => ({ url: x.src, path: x.dataset.path || "" }));
+      const items = imgs.map((x) => ({ url: x.src, path: x.dataset.path || "", date: sec?.date || "" }));
       this.lightbox?.open(items, Math.max(0, imgs.indexOf(img)));
       return;
     }
@@ -5557,8 +7245,389 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
       this.setSheet(this.S.sheet === "atlas" ? null : "atlas");
       return;
     }
+    if (t.dataset.hubtab) {
+      this.hubTab = t.dataset.hubtab;
+      this.activeTrackId = null;
+      this.renderHub();
+      return;
+    }
     if (act === "atlas-shuffle") {
-      this.renderAtlas(true);
+      this.renderHub(true);
+      return;
+    }
+    if (act === "gal-all" || act === "gal-feat") {
+      this.galleryOnlyFeatured = act === "gal-feat";
+      this.renderGalleryTab();
+      return;
+    }
+    if (t.dataset.galidx !== void 0) {
+      const items = this.q(".ds-atlas-body")?._galleryItems || [];
+      if (items.length) this.lightbox?.open(items, Number(t.dataset.galidx) || 0);
+      return;
+    }
+    if (t.dataset.trkfilter) {
+      this.trackStatusFilter = t.dataset.trkfilter;
+      this.renderTracksTab();
+      return;
+    }
+    if (act === "track-new-toggle") {
+      this.trackNewOpen = !this.trackNewOpen;
+      this.renderTracksTab();
+      return;
+    }
+    if (act === "clear-pending-link") {
+      this.pendingLinkEntryKey = null;
+      this.renderTracksTab();
+      return;
+    }
+    if (act === "clear-write-ctx") {
+      this.pendingTrackId = null;
+      this.pendingCapsuleId = null;
+      this.renderWriteContextBanner();
+      return;
+    }
+    if (act === "track-create") {
+      const title = this.q(".ds-ntrk-title")?.value || "";
+      const nextStep = this.q(".ds-ntrk-next")?.value || "";
+      const reviewDate = this.q(".ds-ntrk-rev")?.value || "";
+      const initialSection = this.pendingLinkEntryKey ? this.section(this.pendingLinkEntryKey) : null;
+      const tr = createTrackObj({ title, nextStep, reviewDate, initialSection });
+      if (!tr) {
+        new import_obsidian3.Notice("\u8BF7\u586B\u5199\u5173\u6CE8\u4E8B\u9879\u540D\u79F0");
+        return;
+      }
+      this.plugin.data.tracks.unshift(tr);
+      await this.plugin.saveAll();
+      this.trackNewOpen = false;
+      this.pendingLinkEntryKey = null;
+      this.activeTrackId = tr.id;
+      this.syncHubReminderDot();
+      this.renderHub();
+      this.toast(`\u5DF2\u521B\u5EFA\u7EBF\u7D22\u300C${tr.title}\u300D`);
+      return;
+    }
+    if (act === "track-bind-pending") {
+      const tr = this.plugin.data.tracks.find((x) => x.id === t.dataset.tid);
+      const sec = this.pendingLinkEntryKey ? this.section(this.pendingLinkEntryKey) : null;
+      if (tr && sec) {
+        const lk = makeTrackLink(sec);
+        if (lk && !(tr.links || []).some((x) => sameTrackLink(x, lk))) {
+          tr.links = tr.links || [];
+          tr.links.push(lk);
+          tr.updatedAt = Date.now();
+          await this.plugin.saveAll();
+          this.toast(`\u5DF2\u5173\u8054\u5230\u300C${tr.title}\u300D`);
+        } else {
+          this.toast("\u8BE5\u65E5\u8BB0\u5DF2\u5728\u6B64\u7EBF\u7D22\u4E2D");
+        }
+        this.pendingLinkEntryKey = null;
+        this.activeTrackId = tr.id;
+        this.renderHub();
+      }
+      return;
+    }
+    if (act === "track-open") {
+      this.activeTrackId = t.dataset.tid || null;
+      this.trackLinkOpen = false;
+      this.trackDeleteConfirmId = null;
+      this.renderTracksTab();
+      return;
+    }
+    if (act === "track-back") {
+      this.activeTrackId = null;
+      this.trackLinkOpen = false;
+      this.trackDeleteConfirmId = null;
+      this.renderTracksTab();
+      return;
+    }
+    if (t.dataset.trkstatus) {
+      const tr = this.plugin.data.tracks.find((x) => x.id === t.dataset.tid);
+      if (tr) {
+        tr.status = t.dataset.trkstatus;
+        tr.updatedAt = Date.now();
+        await this.plugin.saveAll();
+        this.syncHubReminderDot();
+        this.renderHub();
+      }
+      return;
+    }
+    if (act === "track-save") {
+      const tr = this.plugin.data.tracks.find((x) => x.id === t.dataset.tid);
+      if (tr) {
+        tr.nextStep = String(this.q(".ds-trk-nextinp")?.value || "").trim().slice(0, 120);
+        const rv = String(this.q(".ds-trk-revdate")?.value || "").trim();
+        tr.reviewDate = /^\d{4}-\d{2}-\d{2}$/.test(rv) ? rv : "";
+        tr.updatedAt = Date.now();
+        await this.plugin.saveAll();
+        this.syncHubReminderDot();
+        this.renderHub();
+        this.toast("\u5DF2\u66F4\u65B0\u7EBF\u7D22");
+      }
+      return;
+    }
+    if (act === "track-snooze") {
+      const tr = this.plugin.data.tracks.find((x) => x.id === t.dataset.tid);
+      if (tr) {
+        const todayLog = logicalDate(/* @__PURE__ */ new Date(), this.settings.dayStartHour);
+        const base = tr.reviewDate && tr.reviewDate > todayLog ? tr.reviewDate : todayLog;
+        tr.reviewDate = shiftYmd(base, Number(t.dataset.days) || 7);
+        tr.updatedAt = Date.now();
+        await this.plugin.saveAll();
+        this.syncHubReminderDot();
+        this.renderHub();
+        this.toast(`\u56DE\u770B\u65E5\u5DF2\u5EF6\u540E\u81F3 ${tr.reviewDate}`);
+      }
+      return;
+    }
+    if (act === "track-clear-rev") {
+      const tr = this.plugin.data.tracks.find((x) => x.id === t.dataset.tid);
+      if (tr) {
+        tr.reviewDate = "";
+        tr.updatedAt = Date.now();
+        await this.plugin.saveAll();
+        this.syncHubReminderDot();
+        this.renderHub();
+      }
+      return;
+    }
+    if (act === "track-followup") {
+      const tr = this.plugin.data.tracks.find((x) => x.id === t.dataset.tid);
+      if (tr) {
+        this.pendingTrackId = tr.id;
+        this.pendingCapsuleId = null;
+        if (this.composer?.empty()) this.composer.setBackdate(null);
+        this.setSheet("write");
+      }
+      return;
+    }
+    if (act === "track-link-toggle") {
+      this.trackLinkOpen = !this.trackLinkOpen;
+      this.trackLinkQuery = "";
+      this.renderTracksTab();
+      return;
+    }
+    if (act === "track-attach") {
+      const tr = this.plugin.data.tracks.find((x) => x.id === this.activeTrackId);
+      const sec = this.section(t.dataset.key || "");
+      if (tr && sec) {
+        const lk = makeTrackLink(sec);
+        if (lk && !(tr.links || []).some((x) => sameTrackLink(x, lk))) {
+          tr.links = tr.links || [];
+          tr.links.push(lk);
+          tr.updatedAt = Date.now();
+          await this.plugin.saveAll();
+          this.renderTracksTab();
+          this.toast("\u5DF2\u5173\u8054\u65E5\u8BB0");
+        }
+      }
+      return;
+    }
+    if (act === "track-unlink") {
+      const tr = this.plugin.data.tracks.find((x) => x.id === t.dataset.tid);
+      const idx = Number(t.dataset.lidx);
+      if (tr && Array.isArray(tr.links) && idx >= 0 && idx < tr.links.length) {
+        tr.links.splice(idx, 1);
+        tr.updatedAt = Date.now();
+        await this.plugin.saveAll();
+        this.renderTracksTab();
+        this.toast("\u5DF2\u89E3\u9664\u5173\u8054\uFF08\u539F\u65E5\u8BB0\u4FDD\u7559\uFF09");
+      }
+      return;
+    }
+    if (act === "track-del") {
+      this.trackDeleteConfirmId = t.dataset.tid || null;
+      this.renderTracksTab();
+      return;
+    }
+    if (act === "track-del-no") {
+      this.trackDeleteConfirmId = null;
+      this.renderTracksTab();
+      return;
+    }
+    if (act === "track-del-ok") {
+      this.plugin.data.tracks = this.plugin.data.tracks.filter((x) => x.id !== t.dataset.tid);
+      await this.plugin.saveAll();
+      this.activeTrackId = null;
+      this.trackDeleteConfirmId = null;
+      this.syncHubReminderDot();
+      this.renderHub();
+      this.toast("\u5DF2\u5220\u9664\u7EBF\u7D22\uFF08\u539F\u65E5\u8BB0\u4FDD\u7559\uFF09");
+      return;
+    }
+    if (act === "cap-new-toggle") {
+      this.capsuleNewOpen = !this.capsuleNewOpen;
+      if (!this.capsuleNewOpen) this.pendingLinkEntryKey = null;
+      this.renderCapsulesTab();
+      return;
+    }
+    if (t.dataset.capPreset) {
+      const todayLog = logicalDate(/* @__PURE__ */ new Date(), this.settings.dayStartHour);
+      const inp = this.q(".ds-ncap-date");
+      if (inp) inp.value = shiftYmd(todayLog, Number(t.dataset.capPreset) || 30);
+      return;
+    }
+    if (act === "cap-create") {
+      const todayLog = logicalDate(/* @__PURE__ */ new Date(), this.settings.dayStartHour);
+      const sourceSec = this.pendingLinkEntryKey ? this.section(this.pendingLinkEntryKey) : null;
+      const cap = createCapsuleObj({
+        title: this.q(".ds-ncap-title")?.value || "",
+        body: this.q(".ds-ncap-body")?.value || "",
+        unlockDate: this.q(".ds-ncap-date")?.value || "",
+        createdDate: sourceSec?.date || todayLog,
+        mood: sourceSec?.mood || "",
+        weather: sourceSec?.weather || null,
+        tags: sourceSec?.tags || [],
+        sourceKey: this.pendingLinkEntryKey || ""
+      });
+      if (!cap) {
+        new import_obsidian3.Notice("\u8BF7\u586B\u5199\u80F6\u56CA\u5185\u5BB9\u5E76\u9009\u62E9\u5F00\u542F\u65E5\u671F");
+        return;
+      }
+      this.plugin.data.capsules.unshift(cap);
+      await this.plugin.saveAll();
+      this.capsuleNewOpen = false;
+      this.pendingLinkEntryKey = null;
+      this.syncHubReminderDot();
+      this.renderHub();
+      this.toast(`\u5DF2\u5C01\u5B58\u65F6\u95F4\u80F6\u56CA\uFF0C\u5C06\u4E8E ${cap.unlockDate} \u5F00\u542F`);
+      return;
+    }
+    if (act === "cap-early") {
+      this.capsuleEarlyConfirmId = t.dataset.cid || null;
+      this.renderCapsulesTab();
+      return;
+    }
+    if (act === "cap-early-no") {
+      this.capsuleEarlyConfirmId = null;
+      this.renderCapsulesTab();
+      return;
+    }
+    if (act === "cap-open") {
+      const cap = this.plugin.data.capsules.find((x) => x.id === t.dataset.cid);
+      if (cap) {
+        cap.openedAt = Date.now();
+        await this.plugin.saveAll();
+        this.capsuleEarlyConfirmId = null;
+        this.syncHubReminderDot();
+        this.renderHub();
+        this.toast("\u65F6\u95F4\u80F6\u56CA\u5DF2\u62C6\u5C01");
+      }
+      return;
+    }
+    if (act === "cap-reply") {
+      const cap = this.plugin.data.capsules.find((x) => x.id === t.dataset.cid);
+      if (cap && this.composer) {
+        this.pendingCapsuleId = cap.id;
+        this.pendingTrackId = null;
+        if (this.composer.empty()) {
+          this.composer.setBackdate(null);
+          this.composer.sub = `\u56DE\u4FE1 \xB7 ${cap.title}`;
+          this.composer.subOpen = true;
+          this.composer.renderFields();
+          this.composer.update();
+        }
+        this.setSheet("write");
+      }
+      return;
+    }
+    if (act === "cap-del") {
+      this.capsuleDeleteConfirmId = t.dataset.cid || null;
+      this.renderCapsulesTab();
+      return;
+    }
+    if (act === "cap-del-ok") {
+      this.plugin.data.capsules = this.plugin.data.capsules.filter((x) => x.id !== t.dataset.cid);
+      await this.plugin.saveAll();
+      this.capsuleDeleteConfirmId = null;
+      this.syncHubReminderDot();
+      this.renderHub();
+      this.toast("\u5DF2\u5220\u9664\u65F6\u95F4\u80F6\u56CA");
+      return;
+    }
+    if (t.dataset.shareScope && this.shareState) {
+      this.shareState.scope = t.dataset.shareScope;
+      void this.renderShareSheet();
+      return;
+    }
+    if (t.dataset.shareTheme && this.shareState) {
+      this.shareState.theme = t.dataset.shareTheme;
+      void this.renderShareSheet();
+      return;
+    }
+    if (t.dataset.shareOpt && this.shareState) {
+      this.shareState[t.dataset.shareOpt] = !this.shareState[t.dataset.shareOpt];
+      void this.renderShareSheet();
+      return;
+    }
+    if (act === "share-save" || act === "share-copy") {
+      void this.exportShareImage(act === "share-copy" ? "copy" : "save");
+      return;
+    }
+    if (act === "ai-idx-sync" && this.plugin?.ai) {
+      void this.plugin.ai.syncVectors(this.allSections(), this.plugin.data.aiExcluded || {}, this.aiConfig()).then((r) => {
+        if (r) this.toast(`\u5411\u91CF\u7D22\u5F15\u5DF2\u66F4\u65B0\uFF08\u65B0\u589E ${r.indexedNow} \u7BC7\uFF09`);
+      }).catch((err) => new import_obsidian3.Notice(`\u7D22\u5F15\u5931\u8D25\uFF1A${err?.message || err}`));
+      return;
+    }
+    if (act === "ai-idx-cancel") {
+      this.plugin?.ai?.cancelIndexing();
+      return;
+    }
+    if (act === "ai-ask") {
+      void this.runAiAsk();
+      return;
+    }
+    if (t.dataset.airevrange) {
+      this.aiReviewRange = t.dataset.airevrange;
+      this.renderAiTab();
+      return;
+    }
+    if (act === "ai-review") {
+      void this.runAiReview();
+      return;
+    }
+    if (act === "toggle-semantic") {
+      this.semanticMode = !this.semanticMode;
+      if (this.semanticMode) void this.runSemanticSearch();
+      else {
+        this.semanticHitKeys = null;
+        this.renderStream();
+      }
+      return;
+    }
+    if (t.dataset.jumpdate) {
+      this.S.date = t.dataset.jumpdate;
+      this.S.limit = 30;
+      this.renderAll();
+      this.toTop();
+      return;
+    }
+    if (act === "reader-serif") {
+      this.settings.readingSerif = !this.settings.readingSerif;
+      await this.plugin.saveAll();
+      this.applyPalette();
+      this.renderReaderSheet();
+      return;
+    }
+    if (act === "reader-size") {
+      const cur = Number(this.settings.readingFontSize) || 15;
+      this.settings.readingFontSize = Math.max(13, Math.min(20, cur + (Number(t.dataset.delta) || 0)));
+      await this.plugin.saveAll();
+      this.applyPalette();
+      this.renderReaderSheet();
+      return;
+    }
+    if (act === "reader-lh") {
+      const cur = Number(this.settings.readingLineHeight) || 1.8;
+      this.settings.readingLineHeight = cur < 1.7 ? 1.8 : cur < 1.95 ? 2.0 : 1.6;
+      await this.plugin.saveAll();
+      this.applyPalette();
+      this.renderReaderSheet();
+      return;
+    }
+    if (act === "reader-echo-toggle") {
+      this.readerEchoOpen = !this.readerEchoOpen;
+      this.renderReaderSheet();
       return;
     }
     if (t.dataset.bujiday) {
@@ -5594,6 +7663,61 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
       if (!s) return;
       const ok = await this.copyText(sectionCopyText(s));
       this.toast(ok ? "\u5DF2\u590D\u5236\u5230\u526A\u8D34\u677F" : "\u590D\u5236\u5931\u8D25");
+      return;
+    }
+    if (t.dataset.readkey) {
+      const k = t.dataset.readkey;
+      this.S.menu = null;
+      this.renderStream();
+      this.syncOverlayScope();
+      this.openReader(k);
+      return;
+    }
+    if (t.dataset.exclkey) {
+      const s = this.section(t.dataset.exclkey);
+      this.S.menu = null;
+      if (s && this.plugin?.data) {
+        const map = this.plugin.data.aiExcluded || (this.plugin.data.aiExcluded = {});
+        const vk = entryVectorKey(s);
+        if (map[vk]) {
+          delete map[vk];
+          this.toast("\u5DF2\u6062\u590D\u8BE5\u7BC7\u53C2\u4E0E AI \u68C0\u7D22\u4E0E\u56DE\u987E");
+        } else {
+          map[vk] = true;
+          await this.plugin.ai?.removeExcludedVector(vk);
+          this.toast("\u5DF2\u6392\u9664\u8BE5\u7BC7 AI \u5904\u7406\u5E76\u6E05\u9664\u672C\u5730\u5411\u91CF");
+        }
+        await this.plugin.saveAll();
+      }
+      this.renderStream();
+      this.syncOverlayScope();
+      return;
+    }
+    if (t.dataset.sharekey) {
+      const k = t.dataset.sharekey;
+      this.S.menu = null;
+      this.renderStream();
+      this.syncOverlayScope();
+      this.openShareStudio(k);
+      return;
+    }
+    if (t.dataset.trackkey) {
+      this.pendingLinkEntryKey = t.dataset.trackkey;
+      this.S.menu = null;
+      this.renderStream();
+      this.syncOverlayScope();
+      this.activeTrackId = null;
+      this.trackStatusFilter = "active";
+      this.openHub("tracks");
+      return;
+    }
+    if (t.dataset.capkey) {
+      this.pendingLinkEntryKey = t.dataset.capkey;
+      this.S.menu = null;
+      this.renderStream();
+      this.syncOverlayScope();
+      this.capsuleNewOpen = true;
+      this.openHub("capsules");
       return;
     }
     if (t.dataset.editkey) {
@@ -5666,6 +7790,8 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
       this.S.tag = null;
       this.S.mood = null;
       this.S.date = null;
+      this.semanticMode = false;
+      this.semanticHitKeys = null;
       this.root.querySelector(".ds-q").value = "";
       this.renderAll();
       this.toTop();
@@ -5722,7 +7848,7 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
       const v = t.dataset.tagchip ?? t.dataset.tag;
       this.S.tag = this.S.tag === v ? null : v;
       this.S.limit = 30;
-      if (this.S.sheet === "filter" || this.S.sheet === "atlas") this.setSheet(null);
+      if (this.S.sheet === "filter" || this.S.sheet === "atlas" || this.S.sheet === "reader") this.setSheet(null);
       this.renderAll();
       this.toTop();
       return;
@@ -5730,7 +7856,7 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
     if (t.dataset.date) {
       this.S.date = this.S.date === t.dataset.date ? null : t.dataset.date;
       this.S.limit = 30;
-      if (this.S.sheet === "cal" || this.S.sheet === "atlas") this.setSheet(null);
+      if (this.S.sheet === "cal" || this.S.sheet === "atlas" || this.S.sheet === "reader") this.setSheet(null);
       this.renderAll();
       this.toTop();
       return;
@@ -6015,24 +8141,57 @@ var DEFAULT_SETTINGS = {
   palette: "auto",
   asrLanguage: "zh",
   weatherAutoFetch: false,
-  weatherLocationMode: "city"
+  weatherLocationMode: "city",
+  geminiApiKey: "",
+  geminiBaseUrl: "https://generativelanguage.googleapis.com",
+  qaModel: "gemini-3.5-flash-lite",
+  reviewModel: "gemini-4-hydrogen",
+  autoEmbedNewEntries: false,
+  readingSerif: false,
+  readingFontSize: 15,
+  readingLineHeight: 1.8
 };
 
 // src/main.ts
 var DiaryStreamPlugin = class extends import_obsidian5.Plugin {
   constructor() {
     super(...arguments);
-    __publicField(this, "data", { settings: { ...DEFAULT_SETTINGS }, recentDeletes: [], fmOwned: {} });
+    __publicField(this, "data", {
+      settings: { ...DEFAULT_SETTINGS },
+      recentDeletes: [],
+      fmOwned: {},
+      featuredPhotos: {},
+      dayCovers: {},
+      tracks: [],
+      capsules: [],
+      aiExcluded: {},
+      qaHistory: [],
+      aiReviews: []
+    });
     __publicField(this, "store");
     __publicField(this, "asr");
     __publicField(this, "weather");
+    __publicField(this, "ai");
   }
   async onload() {
     const saved = await this.loadData();
-    this.data = { settings: { ...DEFAULT_SETTINGS, ...saved?.settings || {} }, recentDeletes: saved?.recentDeletes || [], fmOwned: saved?.fmOwned || {} };
+    this.data = {
+      settings: { ...DEFAULT_SETTINGS, ...saved?.settings || {} },
+      recentDeletes: Array.isArray(saved?.recentDeletes) ? saved.recentDeletes : [],
+      fmOwned: saved?.fmOwned && typeof saved.fmOwned === "object" ? saved.fmOwned : {},
+      featuredPhotos: saved?.featuredPhotos && typeof saved.featuredPhotos === "object" ? saved.featuredPhotos : {},
+      dayCovers: saved?.dayCovers && typeof saved.dayCovers === "object" ? saved.dayCovers : {},
+      tracks: Array.isArray(saved?.tracks) ? saved.tracks : [],
+      capsules: Array.isArray(saved?.capsules) ? saved.capsules : [],
+      aiExcluded: saved?.aiExcluded && typeof saved.aiExcluded === "object" ? saved.aiExcluded : {},
+      qaHistory: Array.isArray(saved?.qaHistory) ? saved.qaHistory : [],
+      aiReviews: Array.isArray(saved?.aiReviews) ? saved.aiReviews : []
+    };
     this.asr = new TinyASRManager();
     this.weather = new WeatherService();
+    this.ai = new GeminiDiaryService();
     void this.asr.refreshState();
+    void this.ai.ensureCache();
     this.store = new DiaryStore(this.app, () => this.data.settings, {
       get: (p) => this.data.fmOwned[p] || [],
       set: (p, t) => {
@@ -6051,7 +8210,27 @@ var DiaryStreamPlugin = class extends import_obsidian5.Plugin {
     this.addCommand({ id: "open-diary-stream-atlas", name: "\u6253\u5F00\u65E5\u8BB0\u6D41\u5E74\u9274\u4E0E\u56DE\u987E", callback: async () => {
       await this.activateView();
       const leaf = this.app.workspace.getLeavesOfType(VIEW_TYPE)[0];
-      leaf?.view?.setSheet?.("atlas");
+      leaf?.view?.openHub?.("atlas");
+    } });
+    this.addCommand({ id: "open-diary-stream-gallery", name: "\u6253\u5F00\u65E5\u8BB0\u6D41\u7167\u7247\u753B\u67B6", callback: async () => {
+      await this.activateView();
+      const leaf = this.app.workspace.getLeavesOfType(VIEW_TYPE)[0];
+      leaf?.view?.openHub?.("gallery");
+    } });
+    this.addCommand({ id: "open-diary-stream-tracks", name: "\u6253\u5F00\u65E5\u8BB0\u6D41\u6301\u7EED\u5173\u6CE8", callback: async () => {
+      await this.activateView();
+      const leaf = this.app.workspace.getLeavesOfType(VIEW_TYPE)[0];
+      leaf?.view?.openHub?.("tracks");
+    } });
+    this.addCommand({ id: "open-diary-stream-capsules", name: "\u6253\u5F00\u65E5\u8BB0\u6D41\u65F6\u95F4\u80F6\u56CA", callback: async () => {
+      await this.activateView();
+      const leaf = this.app.workspace.getLeavesOfType(VIEW_TYPE)[0];
+      leaf?.view?.openHub?.("capsules");
+    } });
+    this.addCommand({ id: "open-diary-stream-ai", name: "\u6253\u5F00\u65E5\u8BB0\u6D41 AI \u95EE\u7B54\u4E0E\u56DE\u987E", callback: async () => {
+      await this.activateView();
+      const leaf = this.app.workspace.getLeavesOfType(VIEW_TYPE)[0];
+      leaf?.view?.openHub?.("ai");
     } });
     this.addSettingTab(new DiarySettingTab(this.app, this));
     this.registerEvent(this.app.vault.on("create", (f) => {
@@ -6074,6 +8253,7 @@ var DiaryStreamPlugin = class extends import_obsidian5.Plugin {
   }
   onunload() {
     this.asr?.dispose();
+    this.ai?.cancelIndexing();
   }
   /** 打开（或切换到）日记流；已有就复用，没有就开在主区域，并设为当前标签页 */
   async activateView() {
@@ -6101,14 +8281,19 @@ var DiarySettingTab = class extends import_obsidian5.PluginSettingTab {
     super(app, plugin);
     this.plugin = plugin;
     __publicField(this, "asrUnsub", null);
+    __publicField(this, "aiUnsub", null);
   }
   hide() {
     this.asrUnsub?.();
     this.asrUnsub = null;
+    this.aiUnsub?.();
+    this.aiUnsub = null;
   }
   display() {
     this.asrUnsub?.();
     this.asrUnsub = null;
+    this.aiUnsub?.();
+    this.aiUnsub = null;
     const { containerEl } = this;
     containerEl.empty();
     const s = this.plugin.data.settings;
@@ -6124,6 +8309,11 @@ var DiarySettingTab = class extends import_obsidian5.PluginSettingTab {
         this.plugin.app.workspace.getLeavesOfType(VIEW_TYPE).forEach((l) => l.view.applyPalette?.());
       });
     });
+    new import_obsidian5.Setting(containerEl).setName("\u4E66\u5377\u886C\u7EBF\u5B57\u4F53").setDesc("\u5F00\u542F\u540E\u5728\u65E5\u8BB0\u6B63\u6587\u4E0E\u6C89\u6D78\u9605\u8BFB\u5668\u4E2D\u4F7F\u7528\u5B8B\u4F53\u886C\u7EBF\u6392\u7248\uFF08\u5373\u65F6\u751F\u6548\uFF09\u3002").addToggle((t) => t.setValue(!!s.readingSerif).onChange(async (v) => {
+      s.readingSerif = v;
+      await save();
+      this.plugin.app.workspace.getLeavesOfType(VIEW_TYPE).forEach((l) => l.view.applyPalette?.());
+    }));
     new import_obsidian5.Setting(containerEl).setName("\u65E5\u8BB0\u6587\u4EF6\u5939").setDesc("\u53EA\u8BFB\u5199\u8FD9\u4E2A\u6587\u4EF6\u5939\u6839\u76EE\u5F55\u4E0B\u7684 YYYY-MM-DD.md\uFF1B\u5B50\u6587\u4EF6\u5939\uFF08\u5982 \u5176\u4ED6\u8BB0\u5F55/\uFF09\u4E0D\u8BFB\u3002").addText((t) => t.setPlaceholder("\u65E5\u8BB0").setValue(s.diaryFolder).onChange(async (v) => {
       s.diaryFolder = v.trim() || "\u65E5\u8BB0";
       await save(true);
@@ -6207,6 +8397,67 @@ var DiarySettingTab = class extends import_obsidian5.PluginSettingTab {
         await save();
       });
     });
+    containerEl.createEl("h3", { text: "Gemini AI \u4E0E\u8BED\u4E49\u5411\u91CF\u68C0\u7D22" });
+    new import_obsidian5.Setting(containerEl).setName("Gemini API Key").setDesc("\u7528\u4E8E\u8BED\u4E49\u5411\u91CF\u7D22\u5F15\uFF08gemini-embedding-001\uFF09\u3001\u6709\u636E\u53EF\u67E5\u95EE\u7B54\u4E0E AI \u56DE\u987E\uFF1B\u4E0D\u586B\u65F6\u96F6\u5916\u53D1\u3002").addText((t) => {
+      t.inputEl.type = "password";
+      t.setPlaceholder("AIza...").setValue(s.geminiApiKey || "").onChange(async (v) => {
+        s.geminiApiKey = v.trim();
+        await save();
+      });
+    });
+    new import_obsidian5.Setting(containerEl).setName("API \u5730\u5740\uFF08\u53EF\u9009\u4E2D\u8F6C\uFF09").setDesc("\u9ED8\u8BA4\u5B98\u65B9 https://generativelanguage.googleapis.com\uFF0C\u5982\u4F7F\u7528\u81EA\u5EFA\u53CD\u4EE3\u53EF\u5728\u6B64\u66FF\u6362\u3002").addText((t) => t.setPlaceholder("https://generativelanguage.googleapis.com").setValue(s.geminiBaseUrl || "https://generativelanguage.googleapis.com").onChange(async (v) => {
+      s.geminiBaseUrl = v.trim() || "https://generativelanguage.googleapis.com";
+      await save();
+    }));
+    new import_obsidian5.Setting(containerEl).setName("\u65E5\u8BB0\u63D0\u95EE\u6A21\u578B").setDesc("\u9ED8\u8BA4 gemini-3.5-flash-lite\uFF08\u54CD\u5E94\u5FEB\u3001\u8D39\u7528\u6781\u4F4E\uFF09\u3002").addDropdown((d) => {
+      for (const [key, label] of AI_MODELS) d.addOption(key, label);
+      d.setValue(s.qaModel || "gemini-3.5-flash-lite").onChange(async (v) => {
+        s.qaModel = v;
+        await save();
+      });
+    });
+    new import_obsidian5.Setting(containerEl).setName("AI \u56DE\u987E\u6A21\u578B").setDesc("\u9ED8\u8BA4\u4F4E\u5E7B\u89C9 gemini-4-hydrogen\uFF0C\u6309\u9700\u624B\u52A8\u89E6\u53D1\u5468/\u6708/\u8DE8\u671F\u56DE\u987E\u3002").addDropdown((d) => {
+      for (const [key, label] of AI_MODELS) d.addOption(key, label);
+      d.setValue(s.reviewModel || "gemini-4-hydrogen").onChange(async (v) => {
+        s.reviewModel = v;
+        await save();
+      });
+    });
+    new import_obsidian5.Setting(containerEl).setName("\u65B0\u5199\u65E5\u8BB0\u81EA\u52A8\u589E\u91CF\u5EFA\u7D22\u5F15").setDesc("\u9ED8\u8BA4\u5173\u95ED\uFF1B\u5F00\u542F\u540E\u4EC5\u5BF9\u65B0\u5199\u4E14\u672A\u6392\u9664 AI \u7684\u65E5\u8BB0\u81EA\u52A8\u751F\u6210\u672C\u5730\u5411\u91CF\uFF0C\u4E0D\u4F1A\u9759\u9ED8\u626B\u63CF\u5386\u53F2\u65E5\u8BB0\u3002").addToggle((t) => t.setValue(!!s.autoEmbedNewEntries).onChange(async (v) => {
+      s.autoEmbedNewEntries = v;
+      await save();
+    }));
+    const aiHost = containerEl.createDiv({ cls: "ds-ai-setting-host" });
+    const renderAiSetting = () => {
+      aiHost.empty();
+      const ai = this.plugin.ai;
+      const secs = this.plugin.store?.list?.().flatMap((d) => d.sections) || [];
+      const st = ai ? ai.statsFor(secs, this.plugin.data.aiExcluded || {}) : { eligible: 0, indexed: 0, pending: 0, excluded: 0, indexing: false, progress: { done: 0, total: 0 } };
+      const desc = st.indexing
+        ? `\u6B63\u5728\u5EFA\u7ACB\u672C\u5730\u5411\u91CF\u7D22\u5F15 (${st.progress.done}/${st.progress.total})\u2026`
+        : `\u5DF2\u7D22\u5F15 ${st.indexed} / ${st.eligible} \u7BC7\uFF08\u5F85\u8865\u9F50 ${st.pending} \u7BC7\uFF0C\u5DF2\u6392\u9664 AI ${st.excluded} \u7BC7\uFF09\u3002\u5411\u91CF\u4EC5\u5B58\u672C\u673A IndexedDB\u3002`;
+      const row = new import_obsidian5.Setting(aiHost).setName("\u672C\u5730\u5411\u91CF\u7D22\u5F15").setDesc(desc);
+      if (st.indexing) {
+        row.addButton((b) => b.setButtonText("\u53D6\u6D88").onClick(() => ai?.cancelIndexing()));
+      } else {
+        row.addButton((b) => b.setButtonText("\u5EFA\u7ACB / \u8865\u9F50\u7D22\u5F15").setCta().onClick(() => {
+          void ai?.syncVectors(secs, this.plugin.data.aiExcluded || {}, { apiKey: s.geminiApiKey, baseUrl: s.geminiBaseUrl }).then((r) => {
+            if (r) new import_obsidian5.Notice(`\u5411\u91CF\u7D22\u5F15\u5B8C\u6210\uFF08\u65B0\u589E ${r.indexedNow} \u7BC7\uFF09`);
+          }).catch((err) => new import_obsidian5.Notice(`\u7D22\u5F15\u5931\u8D25\uFF1A${err?.message || err}`));
+        }));
+        if (st.indexed > 0) {
+          row.addButton((b) => b.setButtonText("\u6E05\u7A7A\u7D22\u5F15").setWarning().onClick(async () => {
+            await ai?.clearVectors();
+            new import_obsidian5.Notice("\u5DF2\u6E05\u7A7A\u672C\u5730\u5411\u91CF\u7D22\u5F15");
+          }));
+        }
+      }
+    };
+    renderAiSetting();
+    if (this.plugin.ai) {
+      this.aiUnsub = this.plugin.ai.subscribe(() => renderAiSetting());
+      void this.plugin.ai.ensureCache().then(() => renderAiSetting());
+    }
     containerEl.createEl("h3", { text: "\u6700\u8FD1\u5220\u9664" });
     const list = this.plugin.data.recentDeletes;
     if (!list.length) containerEl.createEl("p", { text: "\u6CA1\u6709\u5220\u9664\u8BB0\u5F55\u3002", cls: "setting-item-description" });
