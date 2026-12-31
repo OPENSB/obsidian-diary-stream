@@ -1,4 +1,4 @@
-/* 日记流 · 柔雾软卡（Soft Matte Clay）· 全部样式限定在 .ds-view / .ds-leaf / .ds-sheet-modal-wrap 下 */
+/* 日记流 · 克制纸本卡片（Editorial Paper Cards）· 全部样式限定在 .ds-view / .ds-leaf / .ds-sheet-modal-wrap 下 */
 .ds-view {
   padding: 0 !important;
   background: var(--ds-page, var(--background-secondary));
@@ -6,27 +6,28 @@
 
 /* ==================== 主题变量与 6 套可选色调 ==================== */
 .ds-root {
-  --ds-page: color-mix(in srgb, var(--background-secondary) 82%, var(--background-primary));
+  --ds-page: color-mix(in srgb, var(--background-secondary) 86%, var(--background-primary));
   --ds-card: var(--background-primary);
+  --ds-surface: var(--ds-card);
   --ds-soft: color-mix(in srgb, var(--text-normal) 5%, var(--background-primary));
   --ds-soft-2: color-mix(in srgb, var(--text-normal) 9%, var(--background-primary));
   --ds-ink: var(--text-normal);
   --ds-text: color-mix(in srgb, var(--text-normal) 88%, var(--ds-card));
   --ds-muted: var(--text-muted);
   --ds-faint: var(--text-faint);
-  --ds-line: color-mix(in srgb, var(--text-normal) 7%, transparent);
+  --ds-line: color-mix(in srgb, var(--text-normal) 8%, transparent);
   --ds-line-strong: color-mix(in srgb, var(--text-normal) 15%, transparent);
   --ds-accent: var(--interactive-accent);
   --ds-accent-hover: var(--interactive-accent-hover);
   --ds-accent-soft: color-mix(in srgb, var(--interactive-accent) 12%, transparent);
   --ds-on-accent: var(--text-on-accent);
   --ds-heat-rgb: var(--color-green-rgb, 34, 160, 107);
-  --ds-late: var(--color-orange, #d97706);
+  --ds-late: var(--color-orange, #c96f16);
   --ds-late-soft: rgba(var(--color-orange-rgb, 217, 119, 6), 0.12);
-  --ds-radius: 20px;
-  --ds-shadow: 0 1px 3px rgba(15, 23, 42, 0.035), 0 10px 26px -18px rgba(15, 23, 42, 0.14);
+  --ds-radius: 15px;
+  --ds-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
   --ds-shadow-sheet: 0 -10px 36px rgba(15, 23, 42, 0.16);
-  --ds-display: -apple-system, BlinkMacSystemFont, "SF Pro Rounded", "PingFang SC", var(--font-interface, sans-serif);
+  --ds-display: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", var(--font-interface, sans-serif);
   --ds-ease-ios: cubic-bezier(0.32, 0.72, 0, 1);
   --ds-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
   position: relative;
@@ -41,12 +42,13 @@
 .theme-dark .ds-root {
   --ds-page: color-mix(in srgb, var(--background-primary) 94%, #000);
   --ds-card: color-mix(in srgb, var(--background-secondary) 92%, #fff 4%);
+  --ds-surface: var(--ds-card);
   --ds-soft: color-mix(in srgb, #fff 7%, var(--ds-card));
   --ds-soft-2: color-mix(in srgb, #fff 12%, var(--ds-card));
-  --ds-line: rgba(255, 255, 255, 0.07);
+  --ds-line: rgba(255, 255, 255, 0.085);
   --ds-line-strong: rgba(255, 255, 255, 0.15);
   --ds-text: color-mix(in srgb, var(--text-normal) 90%, var(--ds-card));
-  --ds-shadow: 0 1px 0 rgba(255, 255, 255, 0.05) inset, 0 12px 26px -16px rgba(0, 0, 0, 0.55);
+  --ds-shadow: 0 1px 2px rgba(0, 0, 0, 0.36);
   --ds-shadow-sheet: 0 -14px 44px rgba(0, 0, 0, 0.68);
 }
 
@@ -299,7 +301,8 @@ body .ds-scope.ds-root button:focus-visible {
 .ds-head-actions {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
+  min-width: 0;
 }
 .ds-scope.ds-root .ds-icon-btn,
 .ds-scope.ds-root .ds-searchbtn {
@@ -325,11 +328,11 @@ body .ds-scope.ds-root button:focus-visible {
 .ds-scope.ds-root .ds-searchbtn:active {
   transform: scale(0.9);
 }
-.ds-scope.ds-root .ds-filter-trigger.has-dot::after {
+.ds-scope.ds-root .ds-icon-btn.has-dot::after {
   content: "";
   position: absolute;
-  top: 7px;
-  right: 7px;
+  top: 6px;
+  right: 6px;
   width: 7px;
   height: 7px;
   border-radius: 50%;
@@ -352,10 +355,11 @@ body .ds-scope.ds-root button:focus-visible {
 }
 .ds-searchbox.is-open {
   width: 100%;
-  height: 44px;
+  height: 42px;
   border-radius: 999px;
   background: var(--ds-card);
-  box-shadow: var(--ds-shadow);
+  border: 1px solid var(--ds-line);
+  box-shadow: none;
 }
 .ds-searchbox.is-open .ds-searchbtn {
   opacity: 0;
@@ -419,9 +423,10 @@ body .ds-scope.ds-root button:focus-visible {
 }
 .ds-box {
   background: var(--ds-card);
-  border-radius: var(--ds-radius);
-  padding: 16px;
-  box-shadow: var(--ds-shadow);
+  border: 1px solid var(--ds-line);
+  border-radius: 14px;
+  padding: 15px;
+  box-shadow: none;
 }
 .ds-box h5 {
   margin: 0 0 10px;
@@ -538,16 +543,16 @@ body .ds-scope.ds-root button:focus-visible {
 }
 .ds-scope.ds-root .ds-filterbar button:hover { background: var(--ds-accent-soft); }
 
-/* ==================== 紧凑单行日期头 + 柔雾软卡 ==================== */
-.ds-stream, .ds-search-snapshot { display: flex; flex-direction: column; gap: 16px; }
+/* ==================== 紧凑单行日期头 + 克制纸本卡片 ==================== */
+.ds-stream, .ds-search-snapshot { display: flex; flex-direction: column; gap: 13px; }
 .ds-search-snapshot { pointer-events: none; }
-.ds-day { display: flex; flex-direction: column; gap: 8px; }
+.ds-day { display: flex; flex-direction: column; gap: 7px; }
 .ds-day-head {
-  display: flex; align-items: baseline; gap: 8px; padding: 2px 4px 0;
+  display: flex; align-items: baseline; gap: 7px; padding: 4px 3px 0;
 }
 .ds-day-num {
   font-family: var(--ds-display);
-  font-size: 26px; line-height: 1; font-weight: 700;
+  font-size: 23px; line-height: 1; font-weight: 700;
   letter-spacing: -0.03em; color: var(--ds-ink); font-variant-numeric: tabular-nums;
 }
 .ds-today-dot {
@@ -555,75 +560,81 @@ body .ds-scope.ds-root button:focus-visible {
   font-size: 10.5px; font-weight: 600; color: var(--ds-accent);
   background: var(--ds-accent-soft); padding: 1px 7px; border-radius: 999px;
 }
-.ds-wd { font-weight: 500; color: var(--ds-faint); font-size: 12.5px; }
-.ds-day-right { margin-left: auto; display: flex; align-items: center; gap: 8px; }
-.ds-dcount { font-weight: 400; color: var(--ds-faint); font-size: 11.5px; }
+.ds-wd { font-weight: 500; color: var(--ds-faint); font-size: 12px; }
+.ds-day-right { margin-left: auto; display: flex; align-items: center; gap: 10px; }
+.ds-dcount { font-weight: 400; color: var(--ds-faint); font-size: 11.5px; font-variant-numeric: tabular-nums; }
 .ds-scope.ds-root .ds-day-buji {
   display: inline-flex; align-items: center; justify-content: center;
-  height: 26px; padding: 0 10px; border-radius: 999px;
-  font-size: 11.5px; font-weight: 550; line-height: 1; color: var(--ds-muted);
-  background: var(--ds-card); border: 0;
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06);
-  transition: color 140ms, transform 120ms, background 140ms;
+  height: 24px; padding: 0 6px; border-radius: 7px;
+  font-size: 12px; font-weight: 500; line-height: 1; color: var(--ds-muted);
+  background: transparent; border: 0; box-shadow: none;
+  transition: color 140ms, background 140ms, transform 120ms;
 }
-.ds-scope.ds-root .ds-day-buji:hover { color: var(--ds-ink); }
+.ds-scope.ds-root .ds-day-buji:hover { background: var(--ds-soft); color: var(--ds-ink); }
 .ds-scope.ds-root .ds-day-buji:active { transform: scale(0.94); }
 
 .ds-card {
   position: relative;
   background: var(--ds-card);
-  border-radius: 22px;
-  padding: 17px 20px 18px;
-  box-shadow: var(--ds-shadow);
-  transition: box-shadow 300ms ease, background-color 220ms ease;
+  border: 1px solid var(--ds-line);
+  border-radius: var(--ds-radius);
+  padding: 14px 17px 14px;
+  box-shadow: none;
+  transition: border-color 220ms ease, background-color 220ms ease;
 }
 .ds-card.is-buji {
-  background: color-mix(in srgb, var(--ds-late) 6%, var(--ds-card));
+  background: var(--ds-card);
 }
 .ds-card.is-flash {
   animation: ds-card-arrive 440ms var(--ds-ease-out);
 }
 @keyframes ds-card-arrive {
-  0% { opacity: 0; transform: translateY(-12px) scale(0.98); box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--ds-accent) 42%, transparent), var(--ds-shadow); }
-  65% { opacity: 1; transform: none; box-shadow: 0 0 0 2px color-mix(in srgb, var(--ds-accent) 16%, transparent), var(--ds-shadow); }
-  100% { opacity: 1; transform: none; box-shadow: var(--ds-shadow); }
+  0% { opacity: 0; transform: translateY(-10px) scale(0.985); border-color: color-mix(in srgb, var(--ds-accent) 48%, var(--ds-line)); }
+  65% { opacity: 1; transform: none; border-color: color-mix(in srgb, var(--ds-accent) 22%, var(--ds-line)); }
+  100% { opacity: 1; transform: none; border-color: var(--ds-line); }
 }
 .ds-card.is-editing { padding: 14px 16px; }
 .ds-chead {
-  display: flex; align-items: center; gap: 7px;
-  min-height: 28px; min-width: 0; position: relative; margin-bottom: 6px;
+  display: flex; align-items: center; gap: 5px;
+  min-height: 24px; min-width: 0; position: relative; margin-bottom: 6px;
 }
-.ds-t { color: var(--ds-faint); font-size: 12.5px; font-weight: 550; font-variant-numeric: tabular-nums; flex: none; }
+.ds-t { color: var(--ds-faint); font-size: 12px; font-weight: 500; font-variant-numeric: tabular-nums; flex: none; }
+.ds-meta-dot { color: var(--ds-faint); opacity: 0.72; font-size: 12px; flex: none; user-select: none; }
 .ds-late {
-  font-size: 11px; font-weight: 550; color: var(--ds-late);
-  background: var(--ds-late-soft); border-radius: 999px;
-  padding: 1px 7px; line-height: 18px; flex: none;
+  font-size: 12px; font-weight: 550; color: var(--ds-late);
+  background: transparent; border-radius: 0;
+  padding: 0; line-height: 1.25; flex: none;
 }
-.ds-buji-mark { font-size: 11.5px; font-weight: 550; color: var(--ds-late); opacity: 0.9; flex: none; }
+.ds-buji-mark { font-size: 12px; font-weight: 550; color: var(--ds-late); flex: none; }
 .ds-sub {
-  margin: 0 0 8px;
-  font-weight: 650; color: var(--ds-ink); font-size: 16px;
+  margin: 0 0 7px;
+  font-weight: 650; color: var(--ds-ink); font-size: 15.5px;
   line-height: 1.42; letter-spacing: -0.01em;
 }
-.ds-badges { display: flex; gap: 4px; color: var(--ds-faint); margin-left: auto; flex: none; }
-.ds-badges svg.svg-icon { width: 14px; height: 14px; }
+.ds-badges { display: flex; align-items: center; gap: 5px; color: var(--ds-faint); margin-left: auto; flex: none; }
+.ds-badges svg.svg-icon { width: 13.5px; height: 13.5px; }
 .ds-scope.ds-root .ds-kebab {
-  width: 30px; height: 30px; padding: 0; border-radius: 9px;
+  width: 28px; height: 28px; padding: 0; border-radius: 8px;
   display: grid; place-items: center; flex: none;
-  margin-right: -6px; background: transparent; border: 0; box-shadow: none;
+  margin-right: -5px; background: transparent; border: 0; box-shadow: none;
   color: var(--ds-faint);
   transition: background 140ms, color 140ms;
 }
 .ds-scope.ds-root .ds-kebab:hover,
 .ds-scope.ds-root .ds-kebab:active { background: var(--ds-soft); color: var(--ds-ink); }
 .ds-menu {
-  position: absolute; right: -4px; top: 34px; z-index: 25;
-  background: var(--ds-card); border: 1px solid var(--ds-line);
-  border-radius: 14px; padding: 5px; min-width: 148px;
+  position: absolute; right: -4px; top: 32px; z-index: 25;
+  background: var(--ds-card); border: 1px solid var(--ds-line-strong);
+  border-radius: 13px; padding: 5px; min-width: 156px;
   box-shadow: 0 12px 32px -8px rgba(0, 0, 0, 0.22);
-  display: flex; flex-direction: column; gap: 2px;
+  display: flex; flex-direction: column; gap: 1px;
   transform-origin: top right;
   animation: ds-pop-in 150ms var(--ds-ease-out);
+}
+.ds-menu-sep {
+  height: 1px;
+  background: var(--ds-line);
+  margin: 4px 6px;
 }
 @keyframes ds-pop-in {
   from { opacity: 0; transform: scale(0.94); }
@@ -653,14 +664,11 @@ body .ds-scope.ds-root button:focus-visible {
   content: "";
   position: absolute;
   left: 0; right: 0; bottom: 0;
-  height: 44px;
+  height: 34px;
   background: linear-gradient(to bottom, transparent, var(--ds-card));
   pointer-events: none;
   opacity: 1;
   transition: opacity 200ms ease;
-}
-.ds-card.is-buji .ds-body-wrap.is-clamped::after {
-  background: linear-gradient(to bottom, transparent, color-mix(in srgb, var(--ds-late) 6%, var(--ds-card)));
 }
 .ds-body-wrap.is-expanded::after { opacity: 0; }
 .ds-body-wrap.is-clamped .ds-img { display: none; }
@@ -701,19 +709,28 @@ body .ds-scope.ds-root button:focus-visible {
 }
 .ds-root .ds-img + .ds-img, .ds-root .ds-img + br + .ds-img { margin-top: -4px; }
 
-/* 未展开时的底部紧凑图片预览带 */
+/* 未展开时的底部紧凑图片预览带（单图铺满卡宽，消除右侧留白） */
 .ds-collapsed-strip {
-  display: grid; gap: 8px; margin-top: 12px;
+  display: grid; gap: 8px; margin-top: 10px;
 }
-.ds-collapsed-strip.cnt-1 { grid-template-columns: minmax(0, 220px); }
+.ds-collapsed-strip.cnt-1 { grid-template-columns: minmax(0, 1fr); }
 .ds-collapsed-strip.cnt-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .ds-collapsed-strip.cnt-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .ds-scope.ds-root .ds-strip-thumb {
-  position: relative; border-radius: 14px; overflow: hidden;
-  height: 90px; padding: 0; cursor: zoom-in; display: block; width: 100%;
-  background: var(--ds-soft); transition: transform 140ms ease;
+  position: relative; border-radius: 11px; overflow: hidden;
+  height: 92px; padding: 0; cursor: zoom-in; display: block; width: 100%;
+  background: var(--ds-soft); border: 1px solid var(--ds-line);
+  transition: transform 140ms ease;
 }
-.ds-collapsed-strip.cnt-1 .ds-strip-thumb { height: 118px; }
+.ds-collapsed-strip.cnt-1 .ds-strip-thumb {
+  height: auto;
+  aspect-ratio: 16 / 10;
+  max-height: 224px;
+  max-width: 480px;
+}
+.ds-root.is-narrow .ds-collapsed-strip.cnt-1 .ds-strip-thumb {
+  max-width: none;
+}
 .ds-scope.ds-root .ds-strip-thumb:active { transform: scale(0.96); }
 .ds-strip-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .ds-strip-more {
@@ -740,94 +757,104 @@ body .ds-scope.ds-root button:focus-visible {
 .ds-voice audio { display: none; }
 .ds-missing { display: inline-block; font-size: 12.5px; color: var(--ds-faint); border: 1px solid var(--ds-line); border-radius: 10px; padding: 2px 8px; margin: 4px 0; }
 
-/* 卡片底栏：标签 + 紧凑「展开 ⌄」 */
+/* 卡片底栏：轻量标签 + 紧贴正文的「继续阅读」 */
 .ds-card-foot {
   display: flex; align-items: center; justify-content: space-between;
-  gap: 10px; margin-top: 13px; flex-wrap: wrap;
+  gap: 8px; margin-top: 8px; flex-wrap: wrap;
 }
-.ds-tags { display: flex; flex-wrap: wrap; gap: 6px; }
+.ds-tags { display: flex; flex-wrap: wrap; gap: 4px 6px; }
 .ds-scope.ds-root .ds-tag {
   display: inline-flex; align-items: center;
-  height: 25px; padding: 0 10px; border-radius: 999px;
-  font-size: 12px; background: var(--ds-soft); color: var(--ds-muted);
-  transition: background 140ms, color 140ms, transform 120ms;
+  height: 22px; padding: 0 5px; margin: 0 -2px; border-radius: 6px;
+  font-size: 12px; background: transparent; color: var(--ds-faint);
+  transition: background 140ms, color 140ms;
 }
-.ds-scope.ds-root .ds-tag:hover { background: var(--ds-soft-2); color: var(--ds-ink); }
-.ds-scope.ds-root .ds-tag:active { transform: scale(0.94); }
+.ds-scope.ds-root .ds-tag:hover { background: var(--ds-soft); color: var(--ds-ink); }
+.ds-scope.ds-root .ds-tag:active { background: var(--ds-soft-2); }
 .ds-scope.ds-root .ds-tag.ds-dtag:not(.is-on) {
   background: transparent;
-  box-shadow: inset 0 0 0 1px var(--ds-line-strong);
+  box-shadow: none;
+  opacity: 0.78;
 }
-.ds-scope.ds-root .ds-tag.is-on { background: var(--ds-accent); color: var(--ds-on-accent); }
+.ds-scope.ds-root .ds-tag.is-on {
+  background: var(--ds-accent-soft);
+  color: var(--ds-accent);
+  font-weight: 600;
+  padding: 0 8px;
+  margin: 0;
+  border-radius: 999px;
+}
 
 .ds-scope.ds-root .ds-more {
   margin-left: auto;
-  display: inline-grid; place-items: center;
-  width: 28px; height: 28px; padding: 0; border-radius: 999px;
-  background: var(--ds-soft); color: var(--ds-muted);
-  flex: none;
-  transition: background 150ms, color 150ms, transform 120ms;
+  display: inline-flex; align-items: center; gap: 2px;
+  height: auto; width: auto; padding: 2px 3px; border-radius: 6px;
+  background: transparent; color: var(--ds-muted);
+  font-size: 12px; font-weight: 500; font-variant-numeric: tabular-nums;
+  white-space: nowrap; flex: none;
+  transition: background 140ms, color 140ms;
 }
-.ds-scope.ds-root .ds-more:hover { background: var(--ds-soft-2); color: var(--ds-ink); }
-.ds-scope.ds-root .ds-more:active { transform: scale(0.92); }
-.ds-scope.ds-root .ds-more.is-open { background: var(--ds-accent-soft); color: var(--ds-accent); }
-.ds-more-ic { display: inline-flex; transition: transform 260ms var(--ds-ease-ios); }
-.ds-more-ic svg.svg-icon { width: 15px; height: 15px; }
-.ds-more.is-open .ds-more-ic { transform: rotate(180deg); }
+.ds-scope.ds-root .ds-more:hover { background: var(--ds-soft); color: var(--ds-ink); }
+.ds-scope.ds-root .ds-more:active { background: var(--ds-soft-2); }
+.ds-scope.ds-root .ds-more.is-open { background: transparent; color: var(--ds-muted); }
+.ds-more-ic { display: inline-flex; align-items: center; }
+.ds-more-ic svg.svg-icon { width: 13px; height: 13px; }
+.ds-more.is-open .ds-more-ic { display: none; }
 
 .ds-empty { text-align: center; color: var(--ds-faint); padding: 64px 16px; font-size: 14px; line-height: 1.8; }
 .ds-scope.ds-root .ds-loadmore {
   display: flex; align-items: center; justify-content: center; width: 100%;
-  background: var(--ds-card); border-radius: 16px; height: 42px;
-  color: var(--ds-muted); font-size: 13.5px; box-shadow: var(--ds-shadow);
+  background: var(--ds-card); border: 1px solid var(--ds-line); border-radius: 14px; height: 42px;
+  color: var(--ds-muted); font-size: 13.5px; box-shadow: none;
 }
 
-/* ==================== 右下角悬浮圆笔 FAB ==================== */
-.ds-scope.ds-root .ds-fab {
-  position: fixed;
-  right: 22px;
-  bottom: calc(38px + env(safe-area-inset-bottom, 0px));
-  z-index: 35;
-  width: 54px;
-  height: 54px;
-  padding: 0;
-  border-radius: 50%;
-  background: var(--ds-accent);
-  color: var(--ds-on-accent);
-  box-shadow: 0 10px 26px -6px color-mix(in srgb, var(--ds-accent) 45%, rgba(0, 0, 0, 0.35)), 0 2px 6px rgba(0, 0, 0, 0.14);
-  display: grid;
-  place-items: center;
-  opacity: 1;
-  transform: scale(1);
-  transition: opacity 180ms ease, transform 220ms var(--ds-ease-ios), background 150ms;
+/* ==================== 顶栏写日记按钮（取代底部悬浮球，零遮挡正文） ==================== */
+.ds-scope.ds-root .ds-fab.ds-write-trigger {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 11px;
+  margin-left: 2px;
+  border-radius: 999px;
+  background: var(--ds-ink);
+  color: var(--ds-card);
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  flex: none;
+  box-shadow: none;
+  transition: opacity 150ms ease, transform 120ms ease;
 }
-.ds-scope.ds-root .ds-fab svg.svg-icon { width: 21px; height: 21px; }
-.ds-scope.ds-root .ds-fab:hover { background: var(--ds-accent-hover); }
-.ds-scope.ds-root .ds-fab:active { transform: scale(0.91); }
-.ds-scope.ds-root .ds-fab.is-hidden {
-  opacity: 0;
-  transform: scale(0.84);
+.ds-scope.ds-root .ds-fab.ds-write-trigger svg.svg-icon { width: 14px; height: 14px; }
+.ds-scope.ds-root .ds-fab.ds-write-trigger:hover { opacity: 0.88; }
+.ds-scope.ds-root .ds-fab.ds-write-trigger:active { transform: scale(0.95); }
+.ds-scope.ds-root .ds-fab.ds-write-trigger.is-hidden {
+  opacity: 0.4;
   pointer-events: none;
-}
-.ds-scope.ds-root .ds-fab.is-reading:not(.is-hidden) {
-  opacity: 0.34;
-  transform: scale(0.86);
 }
 .ds-scope.ds-root .ds-fab.has-draft::after {
   content: "";
   position: absolute;
-  top: 4px;
-  right: 4px;
-  width: 10px;
-  height: 10px;
+  top: -2px;
+  right: -2px;
+  width: 8px;
+  height: 8px;
   border-radius: 50%;
   background: var(--ds-late);
-  box-shadow: 0 0 0 2px var(--ds-card);
+  box-shadow: 0 0 0 2px var(--ds-page);
 }
-/* 避让 Obsidian 手机端底部原生导航栏 */
-.is-mobile .ds-scope.ds-root .ds-fab {
-  right: 16px;
-  bottom: calc(var(--ds-nav-bottom, 80px) + 12px);
+@media (max-width: 345px) {
+  .ds-scope.ds-root .ds-fab.ds-write-trigger {
+    width: 30px;
+    padding: 0;
+  }
+  .ds-scope.ds-root .ds-fab.ds-write-trigger .ds-write-lbl {
+    display: none;
+  }
 }
 
 /* ==================== 底部抽屉（原生 Modal 承载 + 非宿主兜底） ==================== */
@@ -1506,18 +1533,23 @@ body .modal-container.ds-sheet-modal-wrap > :not(.modal-bg):not(.modal) {
 .ds-root.is-narrow .ds-wrap {
   grid-template-columns: minmax(0, 1fr);
   gap: 6px;
-  padding: 0 14px 140px;
+  padding: 0 14px 108px;
 }
 .ds-root.is-narrow .ds-mhead {
   margin: 0 -14px;
-  padding: 6px 16px;
+  padding: 6px 14px;
   min-height: 44px;
 }
+.ds-root.is-narrow .ds-month-title { font-size: 20px; }
+.ds-root.is-narrow .ds-search-slot,
+.ds-root.is-narrow .ds-icon-btn,
+.ds-root.is-narrow .ds-searchbtn { width: 32px; height: 32px; }
+.ds-root.is-narrow .ds-searchbox:not(.is-open) { width: 32px; height: 32px; }
 .ds-root.is-narrow .ds-sticky {
   top: 44px;
 }
 .ds-root.is-narrow .ds-stream {
-  gap: 14px;
+  gap: 12px;
 }
 .ds-root.is-narrow:not(.ds-sheet-modal-wrap) .ds-side {
   position: fixed;
@@ -1556,6 +1588,7 @@ body .modal-container.ds-sheet-modal-wrap > :not(.modal-bg):not(.modal) {
 .ds-root.is-narrow .ds-side .ds-box,
 .ds-sheet-modal-wrap .ds-side .ds-box {
   background: transparent;
+  border: 0;
   box-shadow: none;
   padding: 0;
   border-radius: 0;
@@ -1565,25 +1598,26 @@ body .modal-container.ds-sheet-modal-wrap > :not(.modal-bg):not(.modal) {
   padding-top: 14px;
   border-top: 1px solid var(--ds-line);
 }
-.ds-root.is-narrow .ds-card { padding: 15px 17px 15px; }
+.ds-root.is-narrow .ds-card { padding: 13px 16px 13px; }
+.ds-root.is-narrow .ds-day-num { font-size: 22px; }
 .ds-root.is-narrow .ds-vbar { width: 64px; }
 
 /* ==================== 回到顶部（仅桌面端） / Toast / 确认框 ==================== */
 .ds-leaf { position: relative; }
 .ds-leaf .view-header-title { cursor: pointer; }
 .ds-leaf .ds-totop {
-  position: absolute; right: 26px; bottom: calc(92px + env(safe-area-inset-bottom, 0px));
-  z-index: 30; width: 42px; height: 42px; border-radius: 50%;
+  position: absolute; right: 26px; bottom: calc(28px + env(safe-area-inset-bottom, 0px));
+  z-index: 30; width: 40px; height: 40px; border-radius: 50%;
   border: 1px solid var(--background-modifier-border);
   background: var(--background-primary); color: var(--text-muted);
   display: grid; place-items: center; padding: 0; cursor: pointer;
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.16);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.14);
   opacity: 0; transform: translateY(8px); pointer-events: none;
   transition: opacity 200ms, transform 200ms;
 }
 .ds-leaf .ds-totop.is-shown { opacity: 1; transform: none; pointer-events: auto; }
 .ds-leaf .ds-totop svg.svg-icon { width: 19px; height: 19px; }
-/* 移动端/窄屏隐藏右下角小圆球，改为轻点顶部「日记流」标题回到顶部，避免和橙色写日记 FAB 打架 */
+/* 移动端/窄屏隐藏右下角小圆球，改为轻点顶部「日记流」标题回到顶部 */
 .is-mobile .ds-leaf .ds-totop,
 .ds-leaf.is-narrow .ds-totop {
   display: none !important;
@@ -1597,7 +1631,7 @@ body .modal-container.ds-sheet-modal-wrap > :not(.modal-bg):not(.modal) {
   font-size: 13px; padding: 9px 12px 9px 16px; border-radius: 999px;
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28); max-width: calc(100% - 32px);
 }
-.is-mobile .ds-toast { bottom: calc(var(--ds-nav-bottom, 80px) + 76px); }
+.is-mobile .ds-toast { bottom: calc(var(--ds-nav-bottom, 80px) + 18px); }
 .ds-toast span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ds-scope.ds-root .ds-toast button { color: var(--ds-card); font-weight: 700; padding: 2px 8px; text-decoration: underline; flex: none; }
 .ds-toast:not(:has(button)) { padding-right: 16px; }
@@ -1672,7 +1706,7 @@ body .modal-container.ds-sheet-modal-wrap > :not(.modal-bg):not(.modal) {
 .ds-modal-preview { overflow: auto; min-width: 0; position: relative; padding: 22px 28px; }
 .ds-modal-preview .ds-stream { gap: 14px; min-height: 100%; }
 .ds-modal-date { font-size: 13px; font-weight: 600; color: var(--ds-muted); }
-.ds-modal-preview .ds-card { padding: 0; box-shadow: none; background: transparent; border-radius: 0; }
+.ds-modal-preview .ds-card { padding: 0; border: 0; box-shadow: none; background: transparent; border-radius: 0; }
 .ds-modal-preview .ds-body-wrap { max-height: none !important; }
 .ds-modal-preview .ds-body-wrap::after { display: none; }
 .ds-modal-preview .ds-more, .ds-modal-preview .ds-collapsed-strip { display: none; }
@@ -1836,47 +1870,58 @@ body .modal-container.ds-sheet-modal-wrap > :not(.modal-bg):not(.modal) {
 .ds-w-item b { font-size: 12.5px; color: var(--ds-ink); font-weight: 600; }
 .ds-w-item span { font-size: 11px; color: var(--ds-faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
 
-/* 卡片头部心情与天气轻展示 */
+/* 卡片头部心情与天气（统一细字元信息，去药丸化） */
 .ds-scope.ds-root .ds-cmood {
   display: inline-flex;
   align-items: center;
-  height: 20px;
-  padding: 0 7px;
-  margin-left: 6px;
-  border-radius: 999px;
-  background: var(--ds-soft);
+  height: auto;
+  padding: 1px 5px;
+  margin: 0 -2px;
+  border-radius: 6px;
+  background: transparent;
   color: var(--ds-muted);
   border: 0;
   box-shadow: none;
-  font-size: 11.5px;
-  line-height: 1;
+  font-size: 12px;
+  line-height: 1.3;
   flex: none;
+  transition: background 140ms, color 140ms;
 }
-.ds-scope.ds-root .ds-cmood:hover,
+.ds-scope.ds-root .ds-cmood:hover {
+  background: var(--ds-soft);
+  color: var(--ds-ink);
+}
 .ds-scope.ds-root .ds-cmood.is-on {
   background: var(--ds-accent-soft);
   color: var(--ds-accent);
+  font-weight: 600;
 }
 .ds-cweather {
-  margin-left: 6px;
-  font-size: 11.5px;
+  margin-left: 0;
+  font-size: 12px;
   color: var(--ds-faint);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 180px;
+  min-width: 0;
+  max-width: 170px;
 }
 
 /* ==================== 年鉴与回顾（Atlas & 往日重现） ==================== */
-.ds-atlas-sheet {
-  width: min(640px, calc(100vw - 24px));
-  max-height: min(84dvh, 760px);
+.ds-sheet.ds-atlas-sheet,
+.ds-sheet-modal-wrap .ds-sheet.ds-atlas-sheet {
+  height: min(82dvh, 720px, calc(var(--ds-vvh, 100dvh) - max(env(safe-area-inset-top, 0px), 24px) - 24px));
+  max-height: calc(var(--ds-vvh, 100dvh) - max(env(safe-area-inset-top, 0px), 24px) - 24px);
 }
 .ds-atlas-body {
+  flex: 1 1 auto;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   gap: 18px;
   padding-bottom: 24px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .ds-atlas-kpis {
   display: grid;
@@ -2442,15 +2487,8 @@ body .modal-container.ds-sheet-modal-wrap > :not(.modal-bg):not(.modal) {
 .ds-cexcl {
   display: inline-flex;
   align-items: center;
-  height: 19px;
-  padding: 0 7px;
-  margin-left: 4px;
-  border-radius: 999px;
-  background: var(--ds-soft);
   color: var(--ds-faint);
-  font-size: 10.5px;
-  font-weight: 550;
-  white-space: nowrap;
+  opacity: 0.72;
   flex: none;
 }
 

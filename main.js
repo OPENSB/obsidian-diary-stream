@@ -5133,6 +5133,10 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
     const fab = this.root?.querySelector(".ds-fab");
     const win = this.root?.ownerDocument?.defaultView;
     if (!fab) return;
+    if (fab.classList?.contains?.("ds-write-trigger")) {
+      fab.classList.remove("is-reading");
+      return;
+    }
     if (win) win.clearTimeout(this.fabIdleTimer);
     if (top <= 24 || dy < -6) {
       fab.classList.remove("is-reading");
@@ -5288,7 +5292,7 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
     if (!next) {
       if (prev === "write" && this.composer?.isDictating?.()) void this.composer.stopRec(true);
       this.root?.querySelector(".ds-backdrop")?.classList.remove("is-open");
-      [".ds-write-sheet", ".ds-edit-sheet", ".ds-side", ".ds-filter-sheet", ".ds-atlas-sheet", ".ds-share-sheet", ".ds-reader-sheet"].forEach((sel) => {
+      [".ds-write-sheet", ".ds-edit-sheet", ".ds-side", ".ds-atlas-sheet", ".ds-share-sheet", ".ds-reader-sheet"].forEach((sel) => {
         const el = this.q(sel);
         el?.classList.remove("is-open", "is-dragging", "is-input-focused");
         if (el) el.style.transform = "";
@@ -5322,8 +5326,8 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
       }
       this.mountEditComposer(editHost, s, { sheet: true, inline: false });
     }
-    const sheetSel = next === "write" ? ".ds-write-sheet" : next === "edit" ? ".ds-edit-sheet" : next === "cal" ? ".ds-side" : next === "atlas" ? ".ds-atlas-sheet" : next === "share" ? ".ds-share-sheet" : next === "reader" ? ".ds-reader-sheet" : ".ds-filter-sheet";
-    const sheetEl = this.q(sheetSel);
+    const sheetSel = next === "write" ? ".ds-write-sheet" : next === "edit" ? ".ds-edit-sheet" : next === "cal" ? ".ds-side" : next === "atlas" ? ".ds-atlas-sheet" : next === "share" ? ".ds-share-sheet" : next === "reader" ? ".ds-reader-sheet" : "";
+    const sheetEl = sheetSel ? this.q(sheetSel) : null;
     const isFullWrite = next === "write" || next === "edit";
     const onShown = () => {
       if (next === "cal") {
@@ -5384,7 +5388,7 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
       modal.open();
     } else {
       this.root?.querySelector(".ds-backdrop")?.classList.add("is-open");
-      [".ds-write-sheet", ".ds-edit-sheet", ".ds-side", ".ds-filter-sheet"].forEach((sel) => {
+      [".ds-write-sheet", ".ds-edit-sheet", ".ds-side", ".ds-atlas-sheet", ".ds-share-sheet", ".ds-reader-sheet"].forEach((sel) => {
         this.root?.querySelector(sel)?.classList.toggle("is-open", sel === sheetSel);
       });
       onShown();
@@ -5434,7 +5438,7 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
           <div class="ds-head-actions">
             <div class="ds-search-slot"><div class="ds-searchbox"><button type="button" class="ds-searchbtn" data-act="togglesearch" aria-expanded="false"><span data-icon="search"></span><span class="ds-sr-only">\u641C\u7D22\u65E5\u8BB0</span></button><div class="ds-searchfield" aria-hidden="true"><label class="ds-search-label"><span class="ds-sr-only">\u641C\u7D22\u5185\u5BB9\u3001\u526F\u6807\u9898\u6216\u6807\u7B7E</span><input type="search" class="ds-q" placeholder="\u641C\u7D22\u65E5\u8BB0\u2026" enterkeyhint="search" disabled></label><button type="button" class="ds-searchclear" data-act="clearsearch" disabled hidden><span data-icon="x"></span><span class="ds-sr-only">\u6E05\u7A7A\u641C\u7D22</span></button></div></div></div>
             <button type="button" class="ds-icon-btn ds-atlas-trigger" data-act="toggleatlas"><span data-icon="compass"></span><span class="ds-sr-only">\u5E74\u9274\u4E0E\u56DE\u987E</span></button>
-            <button type="button" class="ds-icon-btn ds-filter-trigger ds-only-narrow" data-act="togglefilter"><span data-icon="sliders-horizontal"></span><span class="ds-sr-only">\u7B5B\u9009\u4E0E\u6807\u7B7E</span></button>
+            <button type="button" class="ds-fab ds-write-trigger" data-act="openwrite"><span data-icon="pen-line"></span><span class="ds-write-lbl">\u5199\u65E5\u8BB0</span></button>
           </div>
         </div>
         <aside class="ds-side ds-sheet-mobile">
@@ -5455,7 +5459,6 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
           <div class="ds-stream-home"><div class="ds-stream"></div></div>
         </main>
       </div>
-      <button type="button" class="ds-fab" data-act="openwrite"><span data-icon="pen-line"></span><span class="ds-sr-only">\u5199\u65E5\u8BB0</span></button>
       <div class="ds-backdrop" data-act="closesheet"></div>
       <section class="ds-sheet ds-write-sheet" role="dialog" aria-modal="true" aria-label="\u5199\u65E5\u8BB0">
         <div class="ds-sheet-handle"></div>
@@ -5465,11 +5468,6 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
       <section class="ds-sheet ds-edit-sheet" role="dialog" aria-modal="true">
         <div class="ds-sheet-handle"></div>
         <div class="ds-edit-composer"></div>
-      </section>
-      <section class="ds-sheet ds-filter-sheet" role="dialog" aria-modal="true" aria-label="\u7B5B\u9009\u4E0E\u6807\u7B7E">
-        <div class="ds-sheet-handle"></div>
-        <div class="ds-sheet-head"><span class="ds-sheet-title">\u7B5B\u9009\u4E0E\u6807\u7B7E</span><button type="button" class="ds-sheet-close" data-act="closesheet"><span data-icon="x"></span><span class="ds-sr-only">\u5173\u95ED</span></button></div>
-        <div class="ds-sheet-body"><div class="ds-sheet-sec"><h5>\u6309\u65F6\u95F4\u4E0E\u7C7B\u578B</h5><div class="ds-chips ds-mfilterlist"></div></div><div class="ds-sheet-sec ds-mmoodsec" hidden><h5>\u6309\u5FC3\u60C5</h5><div class="ds-chips ds-mmoodlist"></div></div><div class="ds-sheet-sec"><h5>\u5E38\u7528\u6807\u7B7E</h5><div class="ds-taglist ds-mtaglist"></div></div></div>
       </section>
       <section class="ds-sheet ds-atlas-sheet" role="dialog" aria-modal="true">
         <div class="ds-sheet-handle"></div>
@@ -5646,7 +5644,7 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
         }, 140) : 0;
       });
     });
-    [".ds-write-sheet", ".ds-edit-sheet", ".ds-side", ".ds-filter-sheet"].forEach((sel) => this.bindSheetDrag(this.root.querySelector(sel)));
+    [".ds-write-sheet", ".ds-edit-sheet", ".ds-side"].forEach((sel) => this.bindSheetDrag(this.root.querySelector(sel)));
     const q = this.root.querySelector(".ds-q");
     q.addEventListener("input", () => {
       this.S.q = q.value;
@@ -5786,7 +5784,7 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
   }
   /* ---------------- 数据 ---------------- */
   isSearchInteraction(target) {
-    return [".ds-main", ".ds-side", ".ds-calbtn", ".ds-atlas-trigger", ".ds-atlas-sheet", ".ds-share-sheet", ".ds-reader-sheet", ".ds-filter-trigger", ".ds-filter-sheet", ".ds-write-sheet", ".ds-edit-sheet", ".ds-fab", ".ds-confirm", ".ds-toast"].some((selector) => this.root.querySelector(selector)?.contains(target)) || !!this.sheetModal?.containerEl?.contains(target) || !!this.searchModal?.contains(target) || !!this.lightbox?.el.contains(target);
+    return [".ds-main", ".ds-side", ".ds-calbtn", ".ds-atlas-trigger", ".ds-atlas-sheet", ".ds-share-sheet", ".ds-reader-sheet", ".ds-write-sheet", ".ds-edit-sheet", ".ds-fab", ".ds-confirm", ".ds-toast"].some((selector) => this.root.querySelector(selector)?.contains(target)) || !!this.sheetModal?.containerEl?.contains(target) || !!this.searchModal?.contains(target) || !!this.lightbox?.el.contains(target);
   }
   toggleSearch(open, restoreFocus = true) {
     if (!open && this.S.editing) {
@@ -6788,12 +6786,6 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
     if (tl) tl.innerHTML = tagHtml;
     if (ml) ml.innerHTML = moodHtml;
     if (mbox) mbox.hidden = !mc.length;
-    const mfl = this.q(".ds-mfilterlist"), mtl = this.q(".ds-mtaglist"), mml = this.q(".ds-mmoodlist"), msec = this.q(".ds-mmoodsec");
-    if (mfl) mfl.innerHTML = filterHtml;
-    if (mtl) mtl.innerHTML = tagHtml;
-    if (mml) mml.innerHTML = moodHtml;
-    if (msec) msec.hidden = !mc.length;
-    this.root.querySelector(".ds-filter-trigger")?.classList.toggle("has-dot", !!(this.S.filter || this.S.tag || this.S.mood || this.S.date));
   }
   heatWeeks() {
     const heat = this.q(".ds-heat");
@@ -6920,8 +6912,14 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
     const aiExcl = !!this.plugin?.data?.aiExcluded?.[vKey];
     const moodHtml = s.mood ? `<button type="button" class="ds-cmood${this.S.mood === s.mood ? " is-on" : ""}" data-moodchip="${esc(s.mood)}">${esc(s.mood)}</button>` : "";
     const weatherHtml = wText ? `<span class="ds-cweather">${esc(wText)}</span>` : "";
-    const exclHtml = aiExcl ? '<span class="ds-cexcl">\u4E0D\u53C2\u4E0E AI</span>' : "";
-    const when = `${s.time ? `<span class="ds-t">${esc(sectionTimeLabel(s))}</span>${s.late && !s.buji ? '<span class="ds-late">\u51CC\u6668</span>' : ""}${s.buji ? '<span class="ds-buji-mark">\xB7 \u8865\u8BB0</span>' : ""}` : ""}${moodHtml}${weatherHtml}${exclHtml}`;
+    const metaParts = [];
+    if (s.time) metaParts.push(`<span class="ds-t">${esc(sectionTimeLabel(s))}</span>`);
+    if (s.late && !s.buji) metaParts.push('<span class="ds-late">\u51CC\u6668</span>');
+    if (s.buji) metaParts.push('<span class="ds-buji-mark">\u8865\u8BB0</span>');
+    if (moodHtml) metaParts.push(moodHtml);
+    if (weatherHtml) metaParts.push(weatherHtml);
+    const when = metaParts.join('<span class="ds-meta-dot" aria-hidden="true">\xB7</span>');
+    const exclBadge = aiExcl ? '<span class="ds-cexcl"><span data-icon="shield-off"></span><span class="ds-sr-only">\u4E0D\u53C2\u4E0E AI</span></span>' : "";
     const subClean = s.buji ? s.sub.replace(/^\u8865\u8BB0\s*[·|｜:\uFF1A-]?\s*/, "") : s.sub;
     const sub = subClean ? `<h3 class="ds-sub">${highlight(`>${esc(subClean)}<`, this.S.q).slice(1, -1)}</h3>` : "";
     const ctx = { resolve: (l) => this.store.resolve(l, s.path) };
@@ -6941,16 +6939,18 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
       stripHtml = `<div class="ds-collapsed-strip cnt-${shown.length}">${shown.map((img, i) => `<button type="button" class="ds-strip-thumb" data-strip-idx="${i}"><img loading="lazy" decoding="async" alt="" src="${img.url}" data-path="${img.path}">${i === 2 && extraCnt > 0 ? `<span class="ds-strip-more">+${extraCnt}</span>` : ""}</button>`).join("")}</div>`;
     }
     const showClamp = long && !this.searchModal?.open;
+    const charCnt = showClamp ? countDiaryChars(s.text || s.content || "") : 0;
+    const moreLabel = charCnt > 0 ? `\u7EE7\u7EED\u9605\u8BFB \xB7 ${charCnt} \u5B57` : "\u7EE7\u7EED\u9605\u8BFB";
     const hasFoot = tags.length || showClamp;
     return `<article class="ds-card${s.buji ? " is-buji" : ""}" data-key="${esc(key)}">
-      <header class="ds-chead">${when}<span class="ds-badges">${s.hasVoice ? '<span data-icon="mic"></span>' : ""}</span>
+      <header class="ds-chead">${when}<span class="ds-badges">${s.hasVoice ? '<span data-icon="mic"></span>' : ""}${exclBadge}</span>
         <button type="button" class="ds-kebab clickable-icon" data-menu="${esc(key)}"><span data-icon="more-horizontal"></span><span class="ds-sr-only">\u66F4\u591A</span></button>
-        ${this.S.menu === key ? `<div class="ds-menu" role="menu"><button type="button" data-readkey="${esc(key)}"><span data-icon="book-open"></span>\u6C89\u6D78\u9605\u8BFB</button><button type="button" data-copykey="${esc(key)}"><span data-icon="copy"></span>\u590D\u5236</button><button type="button" data-editkey="${esc(key)}"><span data-icon="pencil"></span>\u7F16\u8F91</button><button type="button" data-sharekey="${esc(key)}"><span data-icon="image"></span>\u751F\u6210\u5206\u4EAB\u957F\u56FE</button><button type="button" data-trackkey="${esc(key)}"><span data-icon="git-branch"></span>\u52A0\u5165\u6301\u7EED\u5173\u6CE8</button><button type="button" data-capkey="${esc(key)}"><span data-icon="clock"></span>\u5C01\u5B58\u4E3A\u65F6\u95F4\u80F6\u56CA</button><button type="button" data-exclkey="${esc(key)}"><span data-icon="shield-off"></span>${aiExcl ? "\u6062\u590D\u53C2\u4E0E AI" : "\u6392\u9664 AI \u5904\u7406"}</button><button type="button" data-openkey="${esc(key)}"><span data-icon="file-text"></span>\u6253\u5F00\u6E90\u6587\u4EF6</button><button type="button" data-delkey="${esc(key)}" class="mod-warning"><span data-icon="trash-2"></span>\u5220\u9664</button></div>` : ""}
+        ${this.S.menu === key ? `<div class="ds-menu" role="menu"><button type="button" data-readkey="${esc(key)}"><span data-icon="book-open"></span>\u6C89\u6D78\u9605\u8BFB</button><button type="button" data-editkey="${esc(key)}"><span data-icon="pencil"></span>\u7F16\u8F91</button><button type="button" data-copykey="${esc(key)}"><span data-icon="copy"></span>\u590D\u5236</button><div class="ds-menu-sep" role="separator"></div><button type="button" data-sharekey="${esc(key)}"><span data-icon="image"></span>\u751F\u6210\u5206\u4EAB\u957F\u56FE</button><button type="button" data-trackkey="${esc(key)}"><span data-icon="git-branch"></span>\u52A0\u5165\u6301\u7EED\u5173\u6CE8</button><button type="button" data-capkey="${esc(key)}"><span data-icon="clock"></span>\u5C01\u5B58\u4E3A\u65F6\u95F4\u80F6\u56CA</button><div class="ds-menu-sep" role="separator"></div><button type="button" data-exclkey="${esc(key)}"><span data-icon="shield-off"></span>${aiExcl ? "\u6062\u590D\u53C2\u4E0E AI" : "\u6392\u9664 AI \u5904\u7406"}</button><button type="button" data-openkey="${esc(key)}"><span data-icon="file-text"></span>\u6253\u5F00\u6E90\u6587\u4EF6</button><button type="button" data-delkey="${esc(key)}" class="mod-warning"><span data-icon="trash-2"></span>\u5220\u9664</button></div>` : ""}
       </header>
       ${sub}
       <div class="ds-body-wrap${showClamp ? " is-clamped" : ""}"${showClamp ? ` style="max-height:${CLAMP_PX}px"` : ""}><div class="ds-body">${rendered}</div></div>
       ${stripHtml}
-      ${hasFoot ? `<footer class="ds-card-foot"><div class="ds-tags">${tags.map((t) => `<button type="button" class="ds-tag${own.includes(t) ? "" : " ds-dtag"}${this.S.tag === t ? " is-on" : ""}" data-tag="${esc(t)}">#${esc(t)}</button>`).join("")}</div>${showClamp ? '<button type="button" class="ds-more" aria-expanded="false"><span class="ds-more-ic" data-icon="chevron-down"></span><span class="ds-sr-only ds-more-sr">\u5C55\u5F00</span></button>' : ""}</footer>` : ""}
+      ${hasFoot ? `<footer class="ds-card-foot"><div class="ds-tags">${tags.map((t) => `<button type="button" class="ds-tag${own.includes(t) ? "" : " ds-dtag"}${this.S.tag === t ? " is-on" : ""}" data-tag="${esc(t)}">#${esc(t)}</button>`).join("")}</div>${showClamp ? `<button type="button" class="ds-more" aria-expanded="false" data-more-label="${esc(moreLabel)}"><span class="ds-more-lbl">${esc(moreLabel)}</span><span class="ds-more-ic" data-icon="chevron-right"></span></button>` : ""}</footer>` : ""}
     </article>`;
   }
   dayLabel(d) {
@@ -6973,7 +6973,7 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
       el.innerHTML = selected ? `<div class="ds-modal-date">${this.dayLabel(selected.date)}</div>${this.card(selected)}` : '<div class="ds-preview-empty">\u9009\u62E9\u4E00\u6761\u65E5\u8BB0\u67E5\u770B\u5168\u6587</div>';
     }
     else if (!this.store.loaded) el.innerHTML = '<div class="ds-empty">\u8BFB\u53D6\u4E2D\u2026</div>';
-    else if (!this.days().length) el.innerHTML = `<div class="ds-empty">\u300C${esc(this.store.folder)}\u300D\u91CC\u8FD8\u6CA1\u6709\u65E5\u8BB0\u3002<br>\u70B9\u53F3\u4E0B\u89D2\u6309\u94AE\u5199\u4E0B\u7B2C\u4E00\u6761\u5427\u3002</div>`;
+    else if (!this.days().length) el.innerHTML = `<div class="ds-empty">\u300C${esc(this.store.folder)}\u300D\u91CC\u8FD8\u6CA1\u6709\u65E5\u8BB0\u3002<br>\u70B9\u53F3\u4E0A\u89D2\u300C\u5199\u65E5\u8BB0\u300D\u5199\u4E0B\u7B2C\u4E00\u6761\u5427\u3002</div>`;
     else if (!all.length) el.innerHTML = '<div class="ds-empty">\u6CA1\u6709\u627E\u5230\u5339\u914D\u7684\u65E5\u8BB0</div>';
     else el.innerHTML = days.map((d) => {
       const coverPath = this.plugin?.data?.dayCovers?.[d.date];
@@ -7123,7 +7123,7 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
     const willOpen = forceOpen === null ? isClamped : !!forceOpen;
     if (willOpen === !isClamped) return;
     const reduced = this.root?.ownerDocument?.defaultView?.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
-    const lbl = btn?.querySelector(".ds-more-sr");
+    const lbl = btn?.querySelector(".ds-more-lbl") || btn?.querySelector(".ds-more-sr");
     if (willOpen) {
       const startH = wrap.getBoundingClientRect().height;
       if (!reduced) wrap.style.maxHeight = `${startH}px`;
@@ -7158,7 +7158,7 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
       if (strip) strip.hidden = false;
       btn?.classList.remove("is-open");
       btn?.setAttribute("aria-expanded", "false");
-      if (lbl) lbl.textContent = "\u5C55\u5F00";
+      if (lbl) lbl.textContent = btn?.dataset?.moreLabel || "\u7EE7\u7EED\u9605\u8BFB";
     }
   }
   async onClick(e) {
@@ -7237,18 +7237,19 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
       this.setSheet(null);
       return;
     }
-    if (act === "togglefilter") {
-      this.setSheet(this.S.sheet === "filter" ? null : "filter");
-      return;
-    }
     if (act === "toggleatlas") {
       this.setSheet(this.S.sheet === "atlas" ? null : "atlas");
       return;
     }
     if (t.dataset.hubtab) {
+      const changed = this.hubTab !== t.dataset.hubtab;
       this.hubTab = t.dataset.hubtab;
       this.activeTrackId = null;
       this.renderHub();
+      if (changed) {
+        const hubBody = this.q(".ds-atlas-body");
+        if (hubBody) hubBody.scrollTop = 0;
+      }
       return;
     }
     if (act === "atlas-shuffle") {
@@ -7830,7 +7831,7 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
     if (t.dataset.chip !== void 0) {
       this.S.filter = t.dataset.chip;
       this.S.limit = 30;
-      if (this.S.sheet === "filter" || this.S.sheet === "atlas") this.setSheet(null);
+      if (this.S.sheet === "atlas") this.setSheet(null);
       this.renderAll();
       this.toTop();
       return;
@@ -7839,7 +7840,7 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
       const v = t.dataset.moodchip;
       this.S.mood = this.S.mood === v ? null : v;
       this.S.limit = 30;
-      if (this.S.sheet === "filter" || this.S.sheet === "atlas") this.setSheet(null);
+      if (this.S.sheet === "atlas") this.setSheet(null);
       this.renderAll();
       this.toTop();
       return;
@@ -7848,7 +7849,7 @@ var DiaryStreamView = class extends import_obsidian3.ItemView {
       const v = t.dataset.tagchip ?? t.dataset.tag;
       this.S.tag = this.S.tag === v ? null : v;
       this.S.limit = 30;
-      if (this.S.sheet === "filter" || this.S.sheet === "atlas" || this.S.sheet === "reader") this.setSheet(null);
+      if (this.S.sheet === "atlas" || this.S.sheet === "reader") this.setSheet(null);
       this.renderAll();
       this.toTop();
       return;
@@ -8301,7 +8302,7 @@ var DiarySettingTab = class extends import_obsidian5.PluginSettingTab {
       await this.plugin.saveAll();
       if (reload) await this.plugin.store.loadAll();
     };
-    new import_obsidian5.Setting(containerEl).setName("\u5916\u89C2\u8272\u8C03").setDesc("\u9009\u62E9\u65E5\u8BB0\u6D41\u7684\u67D4\u96FE\u8F6F\u5361\u8272\u8C03\u65B9\u6848\uFF0C\u6D45\u8272\u548C\u6DF1\u8272\u6A21\u5F0F\u5747\u5373\u65F6\u751F\u6548\u3002").addDropdown((d) => {
+    new import_obsidian5.Setting(containerEl).setName("\u5916\u89C2\u8272\u8C03").setDesc("\u9009\u62E9\u65E5\u8BB0\u6D41\u7684\u5916\u89C2\u8272\u8C03\u65B9\u6848\uFF0C\u6D45\u8272\u548C\u6DF1\u8272\u6A21\u5F0F\u5747\u5373\u65F6\u751F\u6548\u3002").addDropdown((d) => {
       for (const [key, label] of PALETTES) d.addOption(key, label);
       d.setValue(s.palette || "auto").onChange(async (v) => {
         s.palette = v;

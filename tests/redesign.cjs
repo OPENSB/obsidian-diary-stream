@@ -115,7 +115,7 @@ test('search outside click does not break on new mobile sheet controls', () => {
     querySelector: (sel) => ({ contains: (t) => t.scope === sel }),
     ownerDocument: { defaultView: { clearTimeout() {}, setTimeout() { return 1; } } }
   };
-  for (const scope of ['.ds-filter-trigger', '.ds-filter-sheet', '.ds-write-sheet', '.ds-fab']) {
+  for (const scope of ['.ds-atlas-trigger', '.ds-atlas-sheet', '.ds-write-sheet', '.ds-fab']) {
     assert.equal(view.isSearchInteraction({ scope }), true, scope);
   }
 });
@@ -427,7 +427,7 @@ test('DiarySheetModal hosts sheet in Obsidian Modal and restores DOM + clears st
   assert.ok(!fab.classList.contains('is-hidden'));
 });
 
-test('card menu includes copy button, sectionCopyText formats clean text, and expand button is arrow-only', () => {
+test('card menu is grouped with copy button, sectionCopyText formats clean text, and expand button is inline reading link', () => {
   assert.equal(sectionCopyText({ sub: '', buji: false, content: '第一段\n\n第二段', raw: '' }), '第一段\n\n第二段');
   assert.equal(sectionCopyText({ sub: '看电影', buji: false, content: '东京奏鸣曲很震撼', raw: '' }), '看电影\n\n东京奏鸣曲很震撼');
   assert.equal(sectionCopyText({ sub: '补记 · 昨天散步', buji: true, content: '走了五公里', raw: '' }), '昨天散步\n\n走了五公里');
@@ -443,6 +443,8 @@ test('card menu includes copy button, sectionCopyText formats clean text, and ex
     sub: '',
     content: '长日记正文'.repeat(50),
     text: '长日记正文'.repeat(50),
+    mood: '怀念',
+    weather: { city: '杭州', condition: '阴', temp: 6 },
     tagLine: ['生活'],
     tags: ['生活'],
     late: false,
@@ -453,8 +455,9 @@ test('card menu includes copy button, sectionCopyText formats clean text, and ex
   view.S.menu = '日记/2026-11-24.md#0';
   const html = view.card(s);
   assert.match(html, /data-copykey="日记\/2026-11-24\.md#0"[^>]*><span data-icon="copy"><\/span>复制<\/button>/);
-  assert.match(html, /class="ds-more"[^>]*aria-expanded="false"><span class="ds-more-ic" data-icon="chevron-down"><\/span><span class="ds-sr-only ds-more-sr">展开<\/span><\/button>/);
-  assert.ok(!html.includes('ds-more-txt'), 'expand button should not render visible 展开 text');
+  assert.equal((html.match(/class="ds-menu-sep"/g) || []).length, 2, 'card menu should be divided into 3 logical groups');
+  assert.ok(html.includes('class="ds-meta-dot"'), 'card metadata items should be joined with subtle dots');
+  assert.match(html, /class="ds-more"[^>]*aria-expanded="false"[^>]*><span class="ds-more-lbl">继续阅读 · 250 字<\/span><span class="ds-more-ic" data-icon="chevron-right"><\/span><\/button>/);
 });
 
 test('dayHeadHtml omits redundant month and syncVisibleMonth updates sticky top bar on scroll', () => {
@@ -639,12 +642,34 @@ test('FAB dims while scrolling down and restores on scroll up or idle; maybeLoad
   assert.equal(view.S.limit, 60);
 });
 
-test('mobile edit sheet shares full-screen keyboard CSS and keeps background card intact while editing', () => {
+test('mobile edit sheet shares full-screen keyboard CSS, Route 1 paper cards define --ds-surface and top write trigger', () => {
   const css = readFileSync(join(__dirname, '..', 'styles.css'), 'utf8');
   assert.match(css, /\.ds-edit-sheet[\s\S]*padding-bottom:\s*var\(--ds-write-kb-inset/);
-  assert.match(css, /\.ds-fab\.is-reading:not\(\.is-hidden\)/);
+  assert.match(css, /--ds-surface:\s*var\(--ds-card\)/);
+  assert.match(css, /\.ds-fab\.ds-write-trigger\s*\{/);
   assert.match(css, /\.ds-fab\.has-draft::after/);
+  assert.match(css, /\.ds-collapsed-strip\.cnt-1\s*\{\s*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
+  assert.match(css, /\.ds-card\.is-buji\s*\{\s*background:\s*var\(--ds-card\)/);
+  assert.match(css, /\.ds-sheet-modal-wrap\s+\.ds-sheet\.ds-atlas-sheet\s*\{[\s\S]*height:\s*min\(82dvh/);
+  assert.match(css, /\.ds-atlas-body\s*\{[\s\S]*flex:\s*1\s+1\s+auto[\s\S]*min-height:\s*0/);
   assert.match(css, /\.ds-wc\s*\{/);
+  assert.match(source, /<div class="ds-head-actions">[\s\S]*?class="ds-fab ds-write-trigger"/);
+  assert.doesNotMatch(source, /<\/div>\s*<button type="button" class="ds-fab"/, 'bottom-right floating FAB should be moved to top bar');
+  assert.ok(!source.includes('ds-filter-trigger') && !source.includes('ds-filter-sheet'), 'redundant mobile filter sheet and button should be removed');
+
+  // Top-bar write trigger stays steady while scrolling (does not fade to is-reading)
+  const topBtnCls = new Set(['ds-write-trigger']);
+  const topBtn = {
+    classList: {
+      add: (c) => topBtnCls.add(c),
+      remove: (c) => topBtnCls.delete(c),
+      contains: (c) => topBtnCls.has(c)
+    }
+  };
+  const topView = new DiaryStreamView(null, {});
+  topView.root = { querySelector: (sel) => sel === '.ds-fab' ? topBtn : null };
+  topView.syncFabScroll(200, 30);
+  assert.equal(topBtnCls.has('is-reading'), false);
 
   const view = new DiaryStreamView(null, { data: { settings: { dayStartHour: 4 } } });
   view.plugin.store = { resolve: () => null };
